@@ -1,0 +1,6 @@
+{
+  "name": "公交堵塞 — 实时交通调度拼图",
+  "description": "融合实时城市环线交通模拟与多层逻辑调度拼图的公交堵塞益智游戏。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
