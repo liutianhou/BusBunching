@@ -1,3 +1,4 @@
+import { SequentialBoardingSim } from './boardingSim';
 import { canBusExit } from './logic';
 import {
   BUS_THEMES,
@@ -9,33 +10,51 @@ import {
   PuzzleState,
 } from './types';
 
+export interface BaySlot {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  cx: number;
+  cy: number;
+  angle: number;
+  unlocked: boolean;
+}
+
 export interface BoardLayout {
   width: number;
   height: number;
+  isMobile: boolean;
+  /** Top cozy townhouse facade height */
+  buildingBottom: number;
+  /** Sidewalk plaza strip where passengers queue */
+  sidewalkTop: number;
+  sidewalkBottom: number;
+  /** Dark asphalt boarding curb strip with angled P/+ bays */
+  asphaltTop: number;
+  asphaltBottom: number;
+  /** Passenger emergence doorway on right side of townhouse */
+  doorX: number;
+  doorY: number;
+  /** Left-side bus stop signpost center */
+  signX: number;
+  signY: number;
+  /** Front-most passenger waiting spot at left end of sidewalk */
+  queueFrontX: number;
+  queueY: number;
+  /** Parking lot concrete grid geometry */
   cellSize: number;
   gridX: number;
   gridY: number;
   gridW: number;
   gridH: number;
-  roadWidth: number;
-  /** Centerline coordinates of the inner BRT transit loop surrounding the depot */
-  brtLeft: number;
-  brtRight: number;
-  brtTop: number;
-  brtBottom: number;
-  /** Centerline coordinates of the outer civilian boulevard loop */
-  civLeft: number;
-  civRight: number;
-  civTop: number;
-  civBottom: number;
-  /** Boarding terminal geometry above the top road */
-  terminalX: number;
-  terminalY: number;
-  terminalW: number;
-  terminalH: number;
-  bayPositions: Array<{ x: number; y: number; w: number; h: number }>;
-  queueStartX: number;
-  queueY: number;
+  /** Perimeter driving lane centerlines for buses exiting parking lot */
+  laneLeft: number;
+  laneRight: number;
+  laneTop: number;
+  laneBottom: number;
+  /** Angled boarding bays (both unlocked P bays and locked + VIP bays) */
+  baySlots: BaySlot[];
 }
 
 interface Point {
@@ -58,16 +77,7 @@ interface TransitBusAnim {
   angle: number;
   speed: number;
   maxSpeed: number;
-  turnSignal: -1 | 0 | 1;
-}
-
-interface HoppingPassenger {
-  color: BusColor;
-  startX: number;
-  startY: number;
-  targetX: number;
-  targetY: number;
-  progress: number;
+  exhaustTimer: number;
 }
 
 interface BumpEffect {
@@ -89,14 +99,13 @@ interface TrafficCar {
   id: number;
   color: string;
   roofColor: string;
-  type: 'sedan' | 'taxi' | 'van';
+  darkColor: string;
   length: number;
   width: number;
-  /** Progress along the clockwise outer boulevard loop (0..perimeter) */
-  dist: number;
+  x: number;
   speed: number;
   maxSpeed: number;
-  braking: boolean;
+  dir: 1 | -1;
 }
 
 interface Particle {
@@ -110,42 +119,35 @@ interface Particle {
   alpha: number;
   life: number;
   maxLife: number;
-  gravity: number;
+  grow: number;
 }
 
-interface TreeProp {
-  rx: number; // relative offset
-  ry: number;
-  radius: number;
-  tone: string;
-  phase: number;
+export interface SpotlightRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
 }
 
 export interface RendererCallbacks {
   onBusClick: (busId: string) => void;
+  onUnlockBayClick?: () => void;
   onSignalLabelChange?: (label: string) => void;
+  onPassengerBoarded?: (boardedNow: number, remainingVisible: number) => void;
+  onBusDeparted?: () => void;
+  onAllSettled?: () => void;
+  onLayoutChange?: () => void;
 }
 
-export interface VisualBayState {
-  bayIndex: number;
-  busId: string;
-  color: BusColor;
-  capacity: number;
-  boarded: number;
-  length: 2 | 3 | 4;
-  arrived: boolean;
-}
+const MAX_PARTICLES = 220;
+const BAY_TILT_RAD = (-20 * Math.PI) / 180;
 
-const MAX_PARTICLES = 180;
-
-const CIVILIAN_STYLES: Array<{ color: string; roofColor: string; type: 'sedan' | 'taxi' | 'van' }> = [
-  { color: '#EAB308', roofColor: '#FEF08A', type: 'taxi' },
-  { color: '#F8FAFC', roofColor: '#E2E8F0', type: 'sedan' },
-  { color: '#475569', roofColor: '#64748B', type: 'sedan' },
-  { color: '#0F766E', roofColor: '#14B8A6', type: 'sedan' },
-  { color: '#E2E8F0', roofColor: '#FFFFFF', type: 'van' },
-  { color: '#B45309', roofColor: '#D97706', type: 'van' },
-  { color: '#334155', roofColor: '#475569', type: 'sedan' },
+const CIV_CAR_STYLES = [
+  { color: '#38BDF8', roofColor: '#7DD3FC', darkColor: '#0369A1' },
+  { color: '#FACC15', roofColor: '#FEF08A', darkColor: '#A16207' },
+  { color: '#FB7185', roofColor: '#FDA4AF', darkColor: '#BE123C' },
+  { color: '#A78BFA', roofColor: '#DDD6FE', darkColor: '#5B21B6' },
+  { color: '#4ADE80', roofColor: '#BBF7D0', darkColor: '#15803D' },
 ];
 
 function lerp(a: number, b: number, t: number): number {
@@ -153,7 +155,7 @@ function lerp(a: number, b: number, t: number): number {
 }
 
 function lerpAngle(a: number, b: number, t: number): number {
-  let diff = ((b - a + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+  const diff = ((b - a + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
   return a + diff * t;
 }
 
@@ -179,7 +181,9 @@ export class BusJamRenderer {
   private puzzleState: PuzzleState | null = null;
   private hintBusId: string | null = null;
   private hoveredBusId: string | null = null;
+  private hoveredLockedBay = false;
   private speedMultiplier = 1;
+  private colorblindMode = false;
   private trafficDensity: 'low' | 'medium' | 'high' = 'medium';
 
   private layout: BoardLayout | null = null;
@@ -189,30 +193,29 @@ export class BusJamRenderer {
   private lastTime = 0;
   private elapsed = 0;
 
-  // Hitstop & camera shake
+  // Juice: hitstop & camera trauma
   private hitstopTimer = 0;
   private trauma = 0;
 
-  // Real-time traffic lights
+  // Traffic signal state (controls perimeter boulevard traffic)
   private lightPhase: 'NS_GREEN' | 'NS_YELLOW' | 'EW_GREEN' | 'EW_YELLOW' = 'NS_GREEN';
   private lightTimer = 0;
   private priorityWaveTimer = 0;
+  private lastEmittedSignalLabel = '';
 
-  // Visual entities
+  // Visual entities & sequential boarding simulator
   private transitBuses: TransitBusAnim[] = [];
-  private visualBays: Array<VisualBayState | null> = [];
-  private visualQueue: BusColor[] = [];
-  private hoppingPassengers: HoppingPassenger[] = [];
+  private boardingSim = new SequentialBoardingSim();
+  private wasBusy = false;
   private bumpEffects: BumpEffect[] = [];
   private spawnAnims: SpawnAnim[] = [];
   private trafficCars: TrafficCar[] = [];
-  private titleDemoBuses: Array<{ dist: number; color: BusColor; speed: number; length: number }> = [];
+  private parkedExhaustTimer = 0;
 
   // Zero-GC pooled particle ring buffer
   private particles: Particle[] = [];
   private particleCursor = 0;
 
-  private trees: TreeProp[] = [];
   private resizeObserver: ResizeObserver | null = null;
 
   constructor(canvas: HTMLCanvasElement, callbacks: RendererCallbacks) {
@@ -229,76 +232,37 @@ export class BusJamRenderer {
         y: 0,
         vx: 0,
         vy: 0,
-        size: 3,
+        size: 4,
         color: '#FFFFFF',
         alpha: 1,
         life: 0,
         maxLife: 0.5,
-        gravity: 0,
+        grow: 4,
       });
     }
 
-    this.initTrees();
     this.initTrafficCars('medium');
-    this.initTitleDemoBuses();
     this.bindEvents();
     this.handleResize();
     this.startLoop();
   }
 
-  private initTrees(): void {
-    // Deterministic urban boulevard tree scatter around outer margins
-    const placements: Array<[number, number, number, string]> = [
-      [0.05, 0.16, 20, '#6B8E6E'],
-      [0.08, 0.28, 15, '#7EA07C'],
-      [0.04, 0.52, 22, '#5F8263'],
-      [0.07, 0.72, 18, '#759774'],
-      [0.05, 0.86, 16, '#6B8E6E'],
-      [0.95, 0.18, 19, '#6B8E6E'],
-      [0.92, 0.34, 15, '#7EA07C'],
-      [0.96, 0.55, 22, '#5F8263'],
-      [0.93, 0.74, 17, '#759774'],
-      [0.95, 0.87, 15, '#6B8E6E'],
-      [0.18, 0.12, 14, '#7EA07C'],
-      [0.82, 0.12, 15, '#6B8E6E'],
-      [0.2, 0.91, 15, '#6B8E6E'],
-      [0.8, 0.91, 16, '#5F8263'],
-    ];
-    this.trees = placements.map(([rx, ry, radius, tone], idx) => ({
-      rx,
-      ry,
-      radius,
-      tone,
-      phase: idx * 1.17,
-    }));
-  }
-
-  private initTitleDemoBuses(): void {
-    const colors: BusColor[] = ['red', 'blue', 'green', 'amber', 'violet'];
-    this.titleDemoBuses = colors.map((color, idx) => ({
-      dist: idx * 320,
-      color,
-      speed: 88 + (idx % 2) * 14,
-      length: idx % 3 === 0 ? 74 : 56,
-    }));
-  }
-
   private initTrafficCars(density: 'low' | 'medium' | 'high'): void {
-    const count = density === 'low' ? 8 : density === 'medium' ? 12 : 16;
+    const count = density === 'low' ? 3 : density === 'medium' ? 4 : 5;
     this.trafficCars = [];
     for (let i = 0; i < count; i++) {
-      const style = CIVILIAN_STYLES[i % CIVILIAN_STYLES.length];
+      const s = CIV_CAR_STYLES[i % CIV_CAR_STYLES.length];
       this.trafficCars.push({
         id: i,
-        color: style.color,
-        roofColor: style.roofColor,
-        type: style.type,
-        length: style.type === 'van' ? 32 : 26,
-        width: style.type === 'van' ? 16 : 14,
-        dist: i * 165,
-        speed: 72,
-        maxSpeed: style.type === 'van' ? 76 : 96 + (i % 3) * 8,
-        braking: false,
+        color: s.color,
+        roofColor: s.roofColor,
+        darkColor: s.darkColor,
+        length: 42,
+        width: 24,
+        x: i * 320 + 60,
+        speed: 68,
+        maxSpeed: 76 + (i % 3) * 14,
+        dir: 1,
       });
     }
   }
@@ -307,12 +271,17 @@ export class BusJamRenderer {
     this.phase = phase;
     if (phase !== 'playing') {
       this.hoveredBusId = null;
+      this.hoveredLockedBay = false;
       this.canvas.style.cursor = 'default';
     }
   }
 
   public setSpeedMultiplier(mult: 1 | 2): void {
     this.speedMultiplier = mult;
+  }
+
+  public setColorblindMode(enabled: boolean): void {
+    this.colorblindMode = enabled;
   }
 
   public setHintBusId(busId: string | null): void {
@@ -326,8 +295,6 @@ export class BusJamRenderer {
     }
   }
 
-  private lastEmittedSignalLabel = '';
-
   private emitSignalLabelIfChanged(): void {
     const label = this.getTrafficLightLabel();
     if (label !== this.lastEmittedSignalLabel) {
@@ -338,54 +305,99 @@ export class BusJamRenderer {
 
   public triggerSignalPriority(): void {
     this.priorityWaveTimer = 6.0;
-    this.lightPhase = this.lightPhase === 'NS_GREEN' || this.lightPhase === 'NS_YELLOW' ? 'EW_GREEN' : 'NS_GREEN';
+    this.lightPhase =
+      this.lightPhase === 'NS_GREEN' || this.lightPhase === 'NS_YELLOW' ? 'EW_GREEN' : 'NS_GREEN';
     this.lightTimer = 0;
     this.emitSignalLabelIfChanged();
   }
 
   public getTrafficLightLabel(): string {
     if (this.priorityWaveTimer > 0) return '绿波优先';
-    return this.lightPhase === 'NS_GREEN' || this.lightPhase === 'NS_YELLOW' ? '南北放行' : '东西放行';
+    return this.lightPhase === 'NS_GREEN' || this.lightPhase === 'NS_YELLOW'
+      ? '南北放行'
+      : '东西放行';
   }
 
-  /**
-   * Hard-syncs visual state to a puzzle snapshot (used on level load, undo, restart, reorder).
-   */
+  public getSpotlightRect(
+    target: 'terminal' | 'depot' | { busId: string }
+  ): SpotlightRect | null {
+    const lay = this.layout;
+    if (!lay) return null;
+    const rect = this.canvas.getBoundingClientRect();
+
+    if (target === 'terminal') {
+      const leftPad = Math.max(12, lay.signX - 42);
+      const rightPad = Math.min(lay.width - 12, lay.doorX + 46);
+      return {
+        x: rect.left + leftPad,
+        y: rect.top + lay.sidewalkTop - 6,
+        w: Math.max(240, rightPad - leftPad),
+        h: lay.asphaltBottom - lay.sidewalkTop + 12,
+      };
+    }
+    if (target === 'depot') {
+      return {
+        x: rect.left + lay.gridX - 10,
+        y: rect.top + lay.gridY - 10,
+        w: lay.gridW + 20,
+        h: lay.gridH + 20,
+      };
+    }
+    if (!this.puzzleState) return null;
+    const bus = this.puzzleState.gridBuses.find((b) => b.id === target.busId);
+    if (!bus) return null;
+    const horiz = bus.dir === 'LEFT' || bus.dir === 'RIGHT';
+    const x = lay.gridX + bus.col * lay.cellSize;
+    const y = lay.gridY + bus.row * lay.cellSize;
+    const w = (horiz ? bus.length : 1) * lay.cellSize;
+    const h = (horiz ? 1 : bus.length) * lay.cellSize;
+    return {
+      x: rect.left + x - 6,
+      y: rect.top + y - 6,
+      w: w + 12,
+      h: h + 12,
+    };
+  }
+
+  public hasActiveDispatchOrBoarding(): boolean {
+    const anyToBay = this.transitBuses.some((tb) => tb.kind === 'to_bay');
+    return anyToBay || this.boardingSim.hasActiveMotion();
+  }
+
   public syncPuzzleState(state: PuzzleState, resetAnimations = true): void {
     this.puzzleState = state;
     this.computeLayout();
 
     if (resetAnimations) {
       this.transitBuses = [];
-      this.hoppingPassengers = [];
       this.bumpEffects = [];
       this.spawnAnims = [];
-      this.visualBays = state.bays.map((b) =>
-        b ? { ...b, arrived: true } : null
+      this.wasBusy = false;
+      this.boardingSim.reset(
+        state.passengers,
+        state.bays.map((b) =>
+          b
+            ? {
+                bayIndex: b.bayIndex,
+                busId: b.busId,
+                color: b.color,
+                length: b.length,
+                capacity: b.capacity,
+                boarded: b.boarded,
+                inFlight: 0,
+                departTimer: null,
+              }
+            : null
+        )
       );
-      this.visualQueue = [...state.passengers];
     } else {
-      // Ensure visualBays array length matches bayCount (e.g. emergency bay unlocked)
-      while (this.visualBays.length < state.bayCount) {
-        this.visualBays.push(null);
-      }
-      this.visualQueue = [...state.passengers];
-      // Sync parked bays that are not mid-transit
-      for (let i = 0; i < state.bays.length; i++) {
-        const logicalBay = state.bays[i];
-        const inTransitForBay = this.transitBuses.some(
-          (tb) => tb.kind === 'to_bay' && tb.bayIndex === i
-        );
-        if (!inTransitForBay) {
-          this.visualBays[i] = logicalBay ? { ...logicalBay, arrived: true } : null;
-        }
-      }
+      this.boardingSim.ensureBayCount(state.bayCount);
     }
   }
 
   public triggerBlockedFeedback(bus: BusSpec, blockerBusId?: string): void {
     this.hitstopTimer = 0.045;
-    this.trauma = Math.min(1, this.trauma + 0.45);
+    this.trauma = Math.min(1, this.trauma + 0.42);
     this.bumpEffects = this.bumpEffects.filter((e) => e.busId !== bus.id);
     this.bumpEffects.push({
       busId: bus.id,
@@ -397,25 +409,25 @@ export class BusJamRenderer {
 
     if (this.layout) {
       const front = this.getBusFrontPoint(bus, this.layout);
-      this.spawnParticles(front.x, front.y, 10, '#F87171', 75, 0.35);
-      this.spawnParticles(front.x, front.y, 6, '#FDE68A', 55, 0.28);
+      this.spawnParticles(front.x, front.y, 8, '#FB7185', 70, 0.34, 2);
+      this.spawnParticles(front.x, front.y, 6, '#FDE047', 52, 0.28, 2);
     }
   }
 
   public triggerBusDispatchAnimation(
     bus: BusSpec,
     bayIndex: number,
-    prevState: PuzzleState,
     nextState: PuzzleState,
-    spawnedBuses: BusSpec[],
-    departedBusIds: string[]
+    spawnedBuses: BusSpec[]
   ): void {
     this.puzzleState = nextState;
     this.computeLayout();
     const lay = this.layout;
     if (!lay) return;
 
-    // Register tunnel spawn pop-in animations
+    this.boardingSim.ensureBayCount(nextState.bayCount);
+    this.wasBusy = true;
+
     for (const sb of spawnedBuses) {
       this.spawnAnims.push({
         busId: sb.id,
@@ -424,30 +436,11 @@ export class BusJamRenderer {
         dir: sb.dir,
       });
       const pt = this.getBusCenter(sb, lay);
-      this.spawnParticles(pt.x, pt.y, 8, '#CBD5E1', 45, 0.35);
+      this.spawnParticles(pt.x, pt.y, 8, '#FFFFFF', 44, 0.38, 6);
     }
 
-    // Build real-time driving waypoints from depot cell -> BRT ring road -> target bay
     const startPt = this.getBusCenter(bus, lay);
     const waypoints = this.buildDispatchWaypoints(bus, bayIndex, lay);
-    const baySlot = lay.bayPositions[bayIndex];
-
-    // Reserve visual bay as arriving
-    while (this.visualBays.length < nextState.bayCount) {
-      this.visualBays.push(null);
-    }
-    const targetLogicalBay: ParkedBus | null = nextState.bays[bayIndex];
-    const willDepartImmediately = departedBusIds.includes(bus.id);
-
-    this.visualBays[bayIndex] = {
-      bayIndex,
-      busId: bus.id,
-      color: bus.color,
-      capacity: bus.capacity,
-      boarded: targetLogicalBay ? targetLogicalBay.boarded : willDepartImmediately ? bus.capacity : 0,
-      length: bus.length,
-      arrived: false,
-    };
 
     this.transitBuses.push({
       busId: bus.id,
@@ -462,62 +455,25 @@ export class BusJamRenderer {
       x: startPt.x,
       y: startPt.y,
       angle: dirToAngle(bus.dir),
-      speed: 95,
-      maxSpeed: 390,
-      turnSignal: 0,
+      speed: 120,
+      maxSpeed: 430,
+      exhaustTimer: 0,
     });
 
-    // Emit exhaust puff on takeoff
     const tail = this.getBusRearPoint(bus, lay);
-    this.spawnParticles(tail.x, tail.y, 7, '#E2E8F0', 38, 0.35);
-
-    // Trigger passenger boarding hop particles toward bay & handle other departed bays
-    const boardedDiff = nextState.boardedPassengers - prevState.boardedPassengers;
-    if (boardedDiff > 0 && baySlot) {
-      const hopCount = Math.min(boardedDiff, 8);
-      for (let i = 0; i < hopCount; i++) {
-        const pColor = prevState.passengers[i] ?? bus.color;
-        this.hoppingPassengers.push({
-          color: pColor,
-          startX: lay.queueStartX + Math.min(i, 4) * 14,
-          startY: lay.queueY,
-          targetX: baySlot.x + baySlot.w / 2,
-          targetY: baySlot.y + baySlot.h / 2,
-          progress: -i * 0.14,
-        });
-      }
-    }
-
-    // Update other bays that were already parked and may have boarded or departed
-    for (let i = 0; i < nextState.bays.length; i++) {
-      if (i === bayIndex) continue;
-      const prevBay = prevState.bays[i];
-      const nextBay = nextState.bays[i];
-      if (prevBay && !nextBay && departedBusIds.includes(prevBay.busId)) {
-        // Trigger departure animation for this bay!
-        this.launchDepartingBus(prevBay, i, lay);
-        this.visualBays[i] = null;
-      } else if (nextBay) {
-        const existing = this.visualBays[i];
-        this.visualBays[i] = {
-          ...nextBay,
-          arrived: existing ? existing.arrived : true,
-        };
-      }
-    }
-
-    // Sync queue visually
-    this.visualQueue = [...nextState.passengers];
+    this.spawnParticles(tail.x, tail.y, 7, 'rgba(255,255,255,0.88)', 36, 0.42, 7);
   }
 
-  private launchDepartingBus(bus: Pick<ParkedBus, 'busId' | 'color' | 'length' | 'capacity'>, bayIndex: number, lay: BoardLayout): void {
-    const slot = lay.bayPositions[bayIndex];
+  private launchDepartingBus(
+    bus: Pick<ParkedBus, 'busId' | 'color' | 'length' | 'capacity'>,
+    bayIndex: number,
+    lay: BoardLayout
+  ): void {
+    const slot = lay.baySlots[bayIndex];
     if (!slot) return;
-    const cx = slot.x + slot.w / 2;
-    const cy = slot.y + slot.h / 2;
     const waypoints: Point[] = [
-      { x: cx, y: lay.brtTop },
-      { x: lay.width + 110, y: lay.brtTop },
+      { x: slot.cx - 28, y: lay.asphaltBottom - 16 },
+      { x: -120, y: lay.asphaltBottom - 16 },
     ];
     this.transitBuses.push({
       busId: `${bus.busId}_dep_${Date.now()}`,
@@ -529,51 +485,52 @@ export class BusJamRenderer {
       kind: 'departing',
       waypoints,
       segIdx: 0,
-      x: cx,
-      y: cy,
-      angle: Math.PI / 2,
-      speed: 85,
-      maxSpeed: 460,
-      turnSignal: -1,
+      x: slot.cx,
+      y: slot.cy,
+      angle: Math.PI + BAY_TILT_RAD,
+      speed: 110,
+      maxSpeed: 500,
+      exhaustTimer: 0,
     });
     const theme = BUS_THEMES[bus.color];
-    this.spawnParticles(cx, cy, 16, theme.roof, 110, 0.55);
-    this.spawnParticles(cx, cy, 10, '#FDE047', 90, 0.5);
+    this.spawnParticles(slot.cx, slot.cy, 12, theme.roof, 105, 0.52, 4);
+    this.spawnParticles(slot.cx, slot.cy, 10, '#FDE047', 90, 0.48, 3);
+    this.spawnParticles(slot.cx + 18, slot.cy + 16, 8, 'rgba(255,255,255,0.9)', 45, 0.5, 9);
   }
 
   private buildDispatchWaypoints(bus: BusSpec, bayIndex: number, lay: BoardLayout): Point[] {
     const start = this.getBusCenter(bus, lay);
-    const slot = lay.bayPositions[bayIndex];
-    const targetX = slot ? slot.x + slot.w / 2 : lay.terminalX + lay.terminalW / 2;
-    const targetY = slot ? slot.y + slot.h / 2 : lay.terminalY + lay.terminalH / 2;
+    const slot = lay.baySlots[bayIndex];
+    const targetX = slot ? slot.cx : lay.width / 2;
+    const targetY = slot ? slot.cy : (lay.asphaltTop + lay.asphaltBottom) / 2;
+    const approachY = lay.laneTop;
     const pts: Point[] = [];
 
     if (bus.dir === 'UP') {
-      pts.push({ x: start.x, y: lay.brtTop });
-      pts.push({ x: targetX, y: lay.brtTop });
+      pts.push({ x: start.x, y: approachY });
+      pts.push({ x: targetX, y: approachY });
       pts.push({ x: targetX, y: targetY });
     } else if (bus.dir === 'LEFT') {
-      pts.push({ x: lay.brtLeft, y: start.y });
-      pts.push({ x: lay.brtLeft, y: lay.brtTop });
-      pts.push({ x: targetX, y: lay.brtTop });
+      pts.push({ x: lay.laneLeft, y: start.y });
+      pts.push({ x: lay.laneLeft, y: approachY });
+      pts.push({ x: targetX, y: approachY });
       pts.push({ x: targetX, y: targetY });
     } else if (bus.dir === 'RIGHT') {
-      pts.push({ x: lay.brtRight, y: start.y });
-      pts.push({ x: lay.brtRight, y: lay.brtTop });
-      pts.push({ x: targetX, y: lay.brtTop });
+      pts.push({ x: lay.laneRight, y: start.y });
+      pts.push({ x: lay.laneRight, y: approachY });
+      pts.push({ x: targetX, y: approachY });
       pts.push({ x: targetX, y: targetY });
     } else {
-      // DOWN -> choose shorter side around depot
       const goLeft = start.x <= lay.gridX + lay.gridW / 2;
-      pts.push({ x: start.x, y: lay.brtBottom });
+      pts.push({ x: start.x, y: lay.laneBottom });
       if (goLeft) {
-        pts.push({ x: lay.brtLeft, y: lay.brtBottom });
-        pts.push({ x: lay.brtLeft, y: lay.brtTop });
+        pts.push({ x: lay.laneLeft, y: lay.laneBottom });
+        pts.push({ x: lay.laneLeft, y: approachY });
       } else {
-        pts.push({ x: lay.brtRight, y: lay.brtBottom });
-        pts.push({ x: lay.brtRight, y: lay.brtTop });
+        pts.push({ x: lay.laneRight, y: lay.laneBottom });
+        pts.push({ x: lay.laneRight, y: approachY });
       }
-      pts.push({ x: targetX, y: lay.brtTop });
+      pts.push({ x: targetX, y: approachY });
       pts.push({ x: targetX, y: targetY });
     }
 
@@ -614,124 +571,136 @@ export class BusJamRenderer {
     count: number,
     color: string,
     speed: number,
-    maxLife: number
+    maxLife: number,
+    grow = 4
   ): void {
     for (let i = 0; i < count; i++) {
       const p = this.particles[this.particleCursor];
       this.particleCursor = (this.particleCursor + 1) % MAX_PARTICLES;
       const a = Math.random() * Math.PI * 2;
-      const spd = speed * (0.35 + Math.random() * 0.75);
+      const spd = speed * (0.3 + Math.random() * 0.75);
       p.active = true;
       p.x = x + (Math.random() - 0.5) * 8;
       p.y = y + (Math.random() - 0.5) * 8;
       p.vx = Math.cos(a) * spd;
       p.vy = Math.sin(a) * spd;
-      p.size = 2.5 + Math.random() * 4;
+      p.size = 3 + Math.random() * 4.5;
       p.color = color;
-      p.alpha = 1;
+      p.alpha = 0.92;
       p.life = 0;
       p.maxLife = maxLife * (0.7 + Math.random() * 0.5);
-      p.gravity = 25;
+      p.grow = grow;
     }
   }
 
   public computeLayout(): void {
     const rect = this.canvas.getBoundingClientRect();
     const width = Math.max(320, rect.width);
-    const height = Math.max(480, rect.height);
+    const height = Math.max(520, rect.height);
+    const isMobile = width < 640;
 
     const cols = this.puzzleState?.cols ?? 5;
     const rows = this.puzzleState?.rows ?? 5;
     const bayCount = this.puzzleState?.bayCount ?? 4;
+    const maxBays = Math.max(bayCount, this.puzzleState?.maxBays ?? 5);
 
-    const isMobile = width < 640;
-    const topHudMargin = isMobile ? 64 : 68;
-    const bottomHudMargin = isMobile ? 76 : 74;
-    const sideMargin = isMobile ? 16 : 36;
+    // Band 1: Cozy brick townhouse facade + stone sidewalk plaza
+    const buildingBottom = Math.round(Math.min(118, Math.max(76, height * 0.125)));
+    const sidewalkH = isMobile ? 54 : 62;
+    const sidewalkTop = buildingBottom;
+    const sidewalkBottom = sidewalkTop + sidewalkH;
 
-    const availW = width - sideMargin * 2;
-    const availH = height - topHudMargin - bottomHudMargin;
+    // Band 2: Dark asphalt boarding curb with angled P / + bays
+    const asphaltH = isMobile ? 86 : 102;
+    const asphaltTop = sidewalkBottom;
+    const asphaltBottom = asphaltTop + asphaltH;
 
-    // Terminal area at top of playfield + dual-lane ring road around depot
-    const terminalH = isMobile ? 96 : 114;
-    const roadWidth = isMobile ? 34 : 52;
-
-    const maxGridW = availW - roadWidth * 2.2 - 16;
-    const maxGridH = availH - terminalH - roadWidth * 2.3 - 14;
+    // Band 3: Clean concrete parking lot arena
+    const bottomHudMargin = isMobile ? 96 : 104;
+    const lotTopPad = isMobile ? 22 : 28;
+    const sidePad = isMobile ? 26 : 56;
+    const availW = width - sidePad * 2;
+    const availH = height - asphaltBottom - bottomHudMargin - lotTopPad;
 
     const cellSize = Math.max(
       34,
-      Math.min(72, Math.floor(Math.min(maxGridW / cols, maxGridH / rows)))
+      Math.min(72, Math.floor(Math.min(availW / cols, availH / rows)))
     );
-
     const gridW = cellSize * cols;
     const gridH = cellSize * rows;
-
-    const totalClusterH = terminalH + roadWidth * 2.1 + gridH;
-    const clusterTop = topHudMargin + Math.max(4, (availH - totalClusterH) / 2);
-
-    const terminalY = clusterTop;
-    const gridY = terminalY + terminalH + roadWidth * 1.1;
     const gridX = Math.floor((width - gridW) / 2);
+    const gridY = Math.floor(asphaltBottom + lotTopPad + Math.max(0, (availH - gridH) / 2));
 
-    const brtGap = roadWidth * 0.34;
-    const civGap = roadWidth * 0.8;
+    const laneGap = Math.max(22, Math.min(34, cellSize * 0.52));
+    const laneLeft = Math.max(24, gridX - laneGap);
+    const laneRight = Math.min(width - 24, gridX + gridW + laneGap);
+    const laneTop = asphaltBottom - 16;
+    const laneBottom = Math.min(height - bottomHudMargin + 10, gridY + gridH + laneGap * 0.85);
 
-    const brtLeft = gridX - brtGap;
-    const brtRight = gridX + gridW + brtGap;
-    const brtTop = gridY - brtGap;
-    const brtBottom = gridY + gridH + brtGap;
+    // Sidewalk landmarks: bus-stop sign on left, arched doorway on right
+    const stageSpan = Math.min(width - 32, Math.max(gridW + 140, isMobile ? 350 : 580));
+    const stageLeft = (width - stageSpan) / 2;
+    const stageRight = stageLeft + stageSpan;
 
-    const civLeft = gridX - civGap;
-    const civRight = gridX + gridW + civGap;
-    const civTop = gridY - civGap;
-    const civBottom = gridY + gridH + civGap;
+    const signX = stageLeft + (isMobile ? 28 : 42);
+    const signY = sidewalkTop + sidewalkH * 0.44;
+    const doorX = stageRight - (isMobile ? 28 : 46);
+    const doorY = buildingBottom - 4;
+    const queueFrontX = signX + (isMobile ? 42 : 56);
+    const queueY = sidewalkTop + sidewalkH * 0.56;
 
-    const terminalW = Math.min(availW, Math.max(gridW + roadWidth * 1.3, isMobile ? 330 : 480));
-    const terminalX = Math.floor((width - terminalW) / 2);
+    // Angled parking bays centered along the dark asphalt curb
+    const totalShownBays = Math.min(6, maxBays);
+    const bayW = isMobile ? 44 : 52;
+    const bayH = isMobile ? 64 : 76;
+    const bayGap = isMobile ? 12 : 18;
+    const baysTotalW = totalShownBays * bayW + (totalShownBays - 1) * bayGap;
+    const bayStartX = (width - baysTotalW) / 2;
+    const bayCenterY = asphaltTop + asphaltH * 0.5;
 
-    // Compute boarding bays inside lower half of terminal
-    const bayGap = isMobile ? 8 : 12;
-    const bayAreaPad = isMobile ? 12 : 20;
-    const bayW = Math.min(78, Math.floor((terminalW - bayAreaPad * 2 - bayGap * (bayCount - 1)) / bayCount));
-    const bayH = isMobile ? 44 : 50;
-    const totalBaysW = bayW * bayCount + bayGap * (bayCount - 1);
-    const bayStartX = terminalX + (terminalW - totalBaysW) / 2;
-    const bayY = terminalY + terminalH - bayH - 6;
-
-    const bayPositions = Array.from({ length: bayCount }, (_, idx) => ({
-      x: bayStartX + idx * (bayW + bayGap),
-      y: bayY,
-      w: bayW,
-      h: bayH,
-    }));
+    const baySlots: BaySlot[] = Array.from({ length: totalShownBays }, (_, idx) => {
+      const cx = bayStartX + idx * (bayW + bayGap) + bayW / 2;
+      return {
+        x: cx - bayW / 2,
+        y: bayCenterY - bayH / 2,
+        w: bayW,
+        h: bayH,
+        cx,
+        cy: bayCenterY,
+        angle: BAY_TILT_RAD,
+        unlocked: idx < bayCount,
+      };
+    });
 
     this.layout = {
       width,
       height,
+      isMobile,
+      buildingBottom,
+      sidewalkTop,
+      sidewalkBottom,
+      asphaltTop,
+      asphaltBottom,
+      doorX,
+      doorY,
+      signX,
+      signY,
+      queueFrontX,
+      queueY,
       cellSize,
       gridX,
       gridY,
       gridW,
       gridH,
-      roadWidth,
-      brtLeft,
-      brtRight,
-      brtTop,
-      brtBottom,
-      civLeft,
-      civRight,
-      civTop,
-      civBottom,
-      terminalX,
-      terminalY,
-      terminalW,
-      terminalH,
-      bayPositions,
-      queueStartX: terminalX + 34,
-      queueY: terminalY + (isMobile ? 24 : 28),
+      laneLeft,
+      laneRight,
+      laneTop,
+      laneBottom,
+      baySlots,
     };
+
     this.rebuildBackgroundCache();
+    this.callbacks.onLayoutChange?.();
   }
 
   private rebuildBackgroundCache(): void {
@@ -746,8 +715,7 @@ export class BusJamRenderer {
     if (!bctx) return;
     bctx.save();
     bctx.scale(this.dpr, this.dpr);
-    this.drawCityGround(bctx, lay);
-    this.drawRoadNetwork(bctx, lay);
+    this.drawStaticDioramaBackdrop(bctx, lay);
     bctx.restore();
   }
 
@@ -783,12 +751,32 @@ export class BusJamRenderer {
     return null;
   }
 
+  private hitTestLockedBay(pt: Point): boolean {
+    if (!this.layout || !this.puzzleState) return false;
+    if (this.puzzleState.extraBayUsed || this.puzzleState.bayCount >= this.puzzleState.maxBays) {
+      return false;
+    }
+    for (const slot of this.layout.baySlots) {
+      if (slot.unlocked) continue;
+      if (
+        pt.x >= slot.x - 4 &&
+        pt.x <= slot.x + slot.w + 4 &&
+        pt.y >= slot.y - 4 &&
+        pt.y <= slot.y + slot.h + 4
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private onPointerMove = (e: PointerEvent): void => {
     if (this.phase !== 'playing') return;
     const pt = this.screenToWorld(e.clientX, e.clientY);
     const hit = this.hitTestBus(pt);
     this.hoveredBusId = hit ? hit.id : null;
-    this.canvas.style.cursor = hit ? 'pointer' : 'default';
+    this.hoveredLockedBay = !hit && this.hitTestLockedBay(pt);
+    this.canvas.style.cursor = hit || this.hoveredLockedBay ? 'pointer' : 'default';
   };
 
   private onPointerDown = (e: PointerEvent): void => {
@@ -797,11 +785,16 @@ export class BusJamRenderer {
     const hit = this.hitTestBus(pt);
     if (hit) {
       this.callbacks.onBusClick(hit.id);
+      return;
+    }
+    if (this.hitTestLockedBay(pt)) {
+      this.callbacks.onUnlockBayClick?.();
     }
   };
 
   private onPointerLeave = (): void => {
     this.hoveredBusId = null;
+    this.hoveredLockedBay = false;
     this.canvas.style.cursor = 'default';
   };
 
@@ -842,9 +835,7 @@ export class BusJamRenderer {
 
   private update(dt: number): void {
     this.elapsed += dt;
-
-    // Trauma decay ticks in real dt even during hitstop
-    this.trauma = Math.max(0, this.trauma - dt * 2.2);
+    this.trauma = Math.max(0, this.trauma - dt * 2.4);
 
     if (this.hitstopTimer > 0) {
       this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
@@ -857,14 +848,20 @@ export class BusJamRenderer {
     if (simDt > 0) {
       this.updateTrafficLights(simDt);
       this.updateTrafficCars(simDt);
-      if (this.phase === 'title') {
-        this.updateTitleDemoBuses(simDt);
-      }
       this.updateTransitBuses(simDt);
-      this.updateHoppingPassengers(simDt);
+      this.updateSequentialBoarding(simDt);
+      this.updateParkedExhaust(simDt);
       this.updateBumpEffects(simDt);
       this.updateSpawnAnims(simDt);
       this.updateParticles(simDt);
+
+      const busyNow = this.hasActiveDispatchOrBoarding();
+      if (this.wasBusy && !busyNow) {
+        this.wasBusy = false;
+        this.callbacks.onAllSettled?.();
+      } else if (busyNow) {
+        this.wasBusy = true;
+      }
     }
   }
 
@@ -900,104 +897,44 @@ export class BusJamRenderer {
     }
   }
 
-  private getCivLoopPerimeter(lay: BoardLayout): {
-    topLen: number;
-    rightLen: number;
-    bottomLen: number;
-    leftLen: number;
-    total: number;
-  } {
-    const topLen = Math.max(80, lay.civRight - lay.civLeft);
-    const rightLen = Math.max(80, lay.civBottom - lay.civTop);
-    const bottomLen = topLen;
-    const leftLen = rightLen;
-    return { topLen, rightLen, bottomLen, leftLen, total: topLen + rightLen + bottomLen + leftLen };
-  }
-
-  private sampleRectLoop(
-    dist: number,
-    left: number,
-    right: number,
-    top: number,
-    bottom: number
-  ): { x: number; y: number; angle: number; edge: 'TOP' | 'RIGHT' | 'BOTTOM' | 'LEFT'; edgePos: number; edgeLen: number } {
-    const w = Math.max(40, right - left);
-    const h = Math.max(40, bottom - top);
-    const total = (w + h) * 2;
-    let d = ((dist % total) + total) % total;
-
-    if (d < w) {
-      return { x: left + d, y: top, angle: 0, edge: 'TOP', edgePos: d, edgeLen: w };
-    }
-    d -= w;
-    if (d < h) {
-      return { x: right, y: top + d, angle: Math.PI / 2, edge: 'RIGHT', edgePos: d, edgeLen: h };
-    }
-    d -= h;
-    if (d < w) {
-      return { x: right - d, y: bottom, angle: Math.PI, edge: 'BOTTOM', edgePos: d, edgeLen: w };
-    }
-    d -= w;
-    return { x: left, y: bottom - d, angle: -Math.PI / 2, edge: 'LEFT', edgePos: d, edgeLen: h };
-  }
-
   private updateTrafficCars(dt: number): void {
     const lay = this.layout;
     if (!lay) return;
-    const perim = this.getCivLoopPerimeter(lay);
-    const total = perim.total;
+    const redLight =
+      this.priorityWaveTimer <= 0 &&
+      (this.lightPhase === 'NS_GREEN' || this.lightPhase === 'NS_YELLOW');
+    const stopX = lay.width * 0.14;
+    const span = lay.width + 180;
 
-    // Sort indices by distance for O(n) car-following spacing
-    const sorted = [...this.trafficCars].sort((a, b) => a.dist - b.dist);
-
-    for (let i = 0; i < sorted.length; i++) {
-      const car = sorted[i];
-      const ahead = sorted[(i + 1) % sorted.length];
-      let gap = ahead.dist - car.dist;
-      if (gap <= 0) gap += total;
-      const minGap = (car.length + ahead.length) * 0.5 + 22;
-
-      const sample = this.sampleRectLoop(
-        car.dist,
-        lay.civLeft,
-        lay.civRight,
-        lay.civTop,
-        lay.civBottom
-      );
-
-      // Check stop line at upcoming intersection
-      let redAhead = false;
-      const distToCorner = sample.edgeLen - sample.edgePos;
-      if (distToCorner > 14 && distToCorner < 44) {
-        const isEW = sample.edge === 'TOP' || sample.edge === 'BOTTOM';
-        if (isEW && (this.lightPhase === 'NS_GREEN' || this.lightPhase === 'NS_YELLOW')) {
-          redAhead = true;
-        } else if (!isEW && (this.lightPhase === 'EW_GREEN' || this.lightPhase === 'EW_YELLOW')) {
-          redAhead = true;
-        }
-      }
-
-      const mustBrake = gap < minGap || redAhead;
-      car.braking = mustBrake && car.speed > 4;
-
-      if (mustBrake) {
-        car.speed = Math.max(0, car.speed - 210 * dt);
+    for (const car of this.trafficCars) {
+      const nearStop = redLight && car.x > stopX - 52 && car.x < stopX - 10;
+      if (nearStop) {
+        car.speed = Math.max(0, car.speed - 220 * dt);
       } else {
-        car.speed = Math.min(car.maxSpeed, car.speed + 115 * dt);
+        car.speed = Math.min(car.maxSpeed, car.speed + 120 * dt);
       }
-
-      car.dist = (car.dist + car.speed * dt) % total;
+      car.x += car.speed * dt;
+      if (car.x > lay.width + 90) {
+        car.x -= span;
+      }
     }
   }
 
-  private updateTitleDemoBuses(dt: number): void {
+  private updateParkedExhaust(dt: number): void {
     const lay = this.layout;
-    if (!lay) return;
-    const w = Math.max(40, lay.brtRight - lay.brtLeft);
-    const h = Math.max(40, lay.brtBottom - lay.brtTop);
-    const total = (w + h) * 2;
-    for (const db of this.titleDemoBuses) {
-      db.dist = (db.dist + db.speed * dt) % total;
+    if (!lay || this.phase === 'title') return;
+    this.parkedExhaustTimer += dt;
+    if (this.parkedExhaustTimer < 0.28) return;
+    this.parkedExhaustTimer = 0;
+
+    for (let i = 0; i < this.boardingSim.bays.length; i++) {
+      const parked = this.boardingSim.bays[i];
+      const slot = lay.baySlots[i];
+      if (!parked || !slot) continue;
+      // Puff gentle white exhaust clouds behind rear of angled parked bus
+      const rx = slot.cx + Math.sin(-slot.angle) * (slot.h * 0.42);
+      const ry = slot.cy + Math.cos(-slot.angle) * (slot.h * 0.42);
+      this.spawnParticles(rx, ry, 1, 'rgba(241, 245, 249, 0.72)', 18, 0.55, 8);
     }
   }
 
@@ -1017,10 +954,24 @@ export class BusJamRenderer {
       const dy = target.y - tb.y;
       const dist = Math.hypot(dx, dy);
 
-      // Accelerate cleanly and brake gently into final bay slot
       const isFinalSeg = tb.segIdx === tb.waypoints.length - 1 && tb.kind === 'to_bay';
-      const targetSpeed = isFinalSeg && dist < 55 ? Math.max(95, dist * 4.5) : tb.maxSpeed;
-      tb.speed = lerp(tb.speed, targetSpeed, Math.min(1, dt * 8));
+      const bayBusy = isFinalSeg && this.boardingSim.bays[tb.bayIndex] !== null;
+      if (bayBusy) {
+        tb.speed = Math.max(0, tb.speed - 400 * dt);
+        continue;
+      }
+
+      const targetSpeed = isFinalSeg && dist < 58 ? Math.max(105, dist * 4.6) : tb.maxSpeed;
+      tb.speed = lerp(tb.speed, targetSpeed, Math.min(1, dt * 8.5));
+
+      // Gentle puffing exhaust while driving
+      tb.exhaustTimer += dt;
+      if (tb.exhaustTimer >= 0.1) {
+        tb.exhaustTimer = 0;
+        const rx = tb.x - Math.cos(tb.angle) * 22;
+        const ry = tb.y - Math.sin(tb.angle) * 22;
+        this.spawnParticles(rx, ry, 1, 'rgba(255, 255, 255, 0.72)', 16, 0.35, 6);
+      }
 
       const step = tb.speed * dt;
       if (dist <= step || dist < 2) {
@@ -1029,19 +980,15 @@ export class BusJamRenderer {
         tb.segIdx += 1;
 
         if (tb.segIdx >= tb.waypoints.length) {
-          // Arrived!
           if (tb.kind === 'to_bay') {
-            const logicalBay = this.puzzleState?.bays[tb.bayIndex] ?? null;
-            if (!logicalBay) {
-              // Bus was filled immediately upon arrival -> launch celebratory departure!
-              this.visualBays[tb.bayIndex] = null;
-              this.launchDepartingBus(tb, tb.bayIndex, lay);
-            } else {
-              this.visualBays[tb.bayIndex] = {
-                ...logicalBay,
-                arrived: true,
-              };
-            }
+            this.boardingSim.parkArrivedBus({
+              bayIndex: tb.bayIndex,
+              busId: tb.busId,
+              color: tb.color,
+              length: tb.length,
+              capacity: tb.capacity,
+              boarded: 0,
+            });
           }
           this.transitBuses.splice(i, 1);
           continue;
@@ -1055,15 +1002,25 @@ export class BusJamRenderer {
     }
   }
 
-  private updateHoppingPassengers(dt: number): void {
-    for (let i = this.hoppingPassengers.length - 1; i >= 0; i--) {
-      const hp = this.hoppingPassengers[i];
-      hp.progress += dt * 3.1;
-      if (hp.progress >= 1) {
-        const theme = BUS_THEMES[hp.color];
-        this.spawnParticles(hp.targetX, hp.targetY, 5, theme.light, 45, 0.25);
-        this.hoppingPassengers.splice(i, 1);
+  private updateSequentialBoarding(dt: number): void {
+    const lay = this.layout;
+    if (!lay) return;
+
+    const events = this.boardingSim.step(dt);
+    const remainingVisible = this.boardingSim.getRemainingVisiblePassengers();
+
+    for (const b of events.boarded) {
+      const slot = lay.baySlots[b.bayIndex];
+      if (slot) {
+        const theme = BUS_THEMES[b.color];
+        this.spawnParticles(slot.cx, slot.cy - 6, 5, theme.roof, 52, 0.28, 2);
       }
+      this.callbacks.onPassengerBoarded?.(b.boardedNow, remainingVisible);
+    }
+
+    for (const d of events.departed) {
+      this.launchDepartingBus(d, d.bayIndex, lay);
+      this.callbacks.onBusDeparted?.();
     }
   }
 
@@ -1071,9 +1028,7 @@ export class BusJamRenderer {
     for (let i = this.bumpEffects.length - 1; i >= 0; i--) {
       const b = this.bumpEffects[i];
       b.timer += dt;
-      if (b.timer >= b.duration) {
-        this.bumpEffects.splice(i, 1);
-      }
+      if (b.timer >= b.duration) this.bumpEffects.splice(i, 1);
     }
   }
 
@@ -1081,9 +1036,7 @@ export class BusJamRenderer {
     for (let i = this.spawnAnims.length - 1; i >= 0; i--) {
       const s = this.spawnAnims[i];
       s.timer += dt;
-      if (s.timer >= s.duration) {
-        this.spawnAnims.splice(i, 1);
-      }
+      if (s.timer >= s.duration) this.spawnAnims.splice(i, 1);
     }
   }
 
@@ -1098,8 +1051,9 @@ export class BusJamRenderer {
       }
       p.x += p.vx * dt;
       p.y += p.vy * dt;
-      p.vx *= 1 - dt * 3.2;
-      p.vy *= 1 - dt * 3.2;
+      p.vx *= 1 - dt * 3.4;
+      p.vy *= 1 - dt * 3.4;
+      p.size += p.grow * dt;
       p.alpha = 1 - p.life / p.maxLife;
     }
   }
@@ -1112,624 +1066,762 @@ export class BusJamRenderer {
     ctx.save();
     ctx.scale(this.dpr, this.dpr);
 
-    // Apply decaying trauma camera shake
     if (this.trauma > 0.005) {
-      const shake = this.trauma * this.trauma * 8;
+      const shake = this.trauma * this.trauma * 7;
       const ox = (Math.sin(this.elapsed * 58) + Math.cos(this.elapsed * 41)) * shake * 0.5;
       const oy = (Math.cos(this.elapsed * 53) - Math.sin(this.elapsed * 37)) * shake * 0.5;
       ctx.translate(ox, oy);
     }
 
+    // 1. Cached static European brick townhouse facade + stone sidewalk + dark asphalt curb + pale concrete lot
     if (this.bgCache) {
       ctx.drawImage(this.bgCache, 0, 0, lay.width, lay.height);
     } else {
-      this.drawCityGround(ctx, lay);
-      this.drawRoadNetwork(ctx, lay);
+      this.drawStaticDioramaBackdrop(ctx, lay);
     }
-    this.drawTrafficLights(ctx, lay);
-    this.drawCivilianTraffic(ctx, lay);
 
+    // 2. Live Traffic Signal post at left edge of curb + cruising background cars on Title Screen
+    this.drawCurbTrafficSignal(ctx, lay);
     if (this.phase === 'title') {
-      this.drawTitleShowcaseDepot(ctx, lay);
-    } else if (this.puzzleState) {
-      this.drawTerminal(ctx, lay, this.puzzleState);
-      this.drawDepotGrid(ctx, lay, this.puzzleState);
-      this.drawTransitBuses(ctx, lay);
-      this.drawHoppingPassengers(ctx);
+      this.drawTitleCurbTraffic(ctx, lay);
     }
 
+    // 3. Angled P / + Boarding Bays on dark asphalt curb
+    this.drawBoardingBays(ctx, lay);
+
+    // 4. Blue square bus-stop signpost with live remaining passenger count + L-shaped 3D peg-doll queue
+    this.drawBusStopSignAndQueue(ctx, lay);
+
+    // 5. Concrete parking lot obstacles, tunnels, exit preview, and 2.5D toy-3D vehicles
+    if (this.puzzleState) {
+      this.drawParkingLot(ctx, lay, this.puzzleState);
+    }
+
+    // 6. Driving buses in transit (exiting lot -> angled bay -> departing)
+    this.drawTransitBuses(ctx, lay);
+
+    // 7. Cute 3D passengers running from sidewalk down into arrived buses
+    this.drawRunningPassengers(ctx, lay);
+
+    // 8. Soft white exhaust puffs & celebration sparkles
     this.drawParticles(ctx);
-    this.drawBoulevardTrees(ctx, lay);
 
     ctx.restore();
   }
 
-  private drawCityGround(ctx: CanvasRenderingContext2D, lay: BoardLayout): void {
-    // Sunlit architectural urban sage-green park ground
-    ctx.fillStyle = '#DCE4DA';
-    ctx.fillRect(0, 0, lay.width, lay.height);
+  /**
+   * Renders the cozy 3D-illustrated Google Play Bus Jam world onto the offscreen background cache:
+   * - Top band: Warm terracotta/honey brick townhouses with blue-shuttered windows, arched doors, potted shrubs & green hedges
+   * - Sidewalk plaza: Light warm stone paving tiles with crisp white curb
+   * - Boarding road: Smooth slate-blue asphalt curb
+   * - Lower arena: Clean bright cool-grey concrete parking lot
+   */
+  private drawStaticDioramaBackdrop(ctx: CanvasRenderingContext2D, lay: BoardLayout): void {
+    // Base Concrete Parking Lot (clean cool daylight grey matching Google Play Bus Jam)
+    const lotGrad = ctx.createLinearGradient(0, lay.asphaltBottom, 0, lay.height);
+    lotGrad.addColorStop(0, '#CBD2DC');
+    lotGrad.addColorStop(0.55, '#C4CBD6');
+    lotGrad.addColorStop(1, '#B8C0CC');
+    ctx.fillStyle = lotGrad;
+    ctx.fillRect(0, lay.asphaltBottom, lay.width, lay.height - lay.asphaltBottom);
 
-    // Subtle geometric architectural pavement tiles
-    ctx.strokeStyle = 'rgba(100, 116, 104, 0.08)';
+    // Subtle bright daylight pool behind the vehicles
+    const radGrad = ctx.createRadialGradient(
+      lay.width / 2,
+      lay.gridY + lay.gridH / 2,
+      40,
+      lay.width / 2,
+      lay.gridY + lay.gridH / 2,
+      Math.max(lay.gridW, lay.gridH) * 0.85
+    );
+    radGrad.addColorStop(0, 'rgba(255, 255, 255, 0.22)');
+    radGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = radGrad;
+    ctx.fillRect(0, lay.asphaltBottom, lay.width, lay.height - lay.asphaltBottom);
+
+    // Subtle architectural concrete expansion joints in the lot
+    ctx.strokeStyle = 'rgba(130, 142, 160, 0.16)';
     ctx.lineWidth = 1;
-    const tile = 48;
+    const jointStep = 84;
     ctx.beginPath();
-    for (let x = 0; x < lay.width; x += tile) {
-      ctx.moveTo(x, 0);
+    for (let x = lay.gridX % jointStep; x < lay.width; x += jointStep) {
+      ctx.moveTo(x, lay.asphaltBottom);
       ctx.lineTo(x, lay.height);
     }
-    for (let y = 0; y < lay.height; y += tile) {
+    for (let y = lay.asphaltBottom + jointStep; y < lay.height; y += jointStep) {
       ctx.moveTo(0, y);
       ctx.lineTo(lay.width, y);
     }
     ctx.stroke();
 
-    // Architectural sunlit city blocks on wide viewports (left & right wings)
-    const rw = lay.roadWidth;
-    const outerLeft = lay.gridX - rw;
-    const outerRight = lay.gridX + lay.gridW + rw;
-    const outerTop = lay.gridY - rw;
-    const outerBottom = lay.gridY + lay.gridH + rw;
+    // Band 2: Dark Slate Asphalt Boarding Curb
+    const asphaltGrad = ctx.createLinearGradient(0, lay.asphaltTop, 0, lay.asphaltBottom);
+    asphaltGrad.addColorStop(0, '#555E6F');
+    asphaltGrad.addColorStop(0.15, '#626C7E');
+    asphaltGrad.addColorStop(1, '#586173');
+    ctx.fillStyle = asphaltGrad;
+    ctx.fillRect(0, lay.asphaltTop, lay.width, lay.asphaltBottom - lay.asphaltTop);
 
-    if (outerLeft > 150) {
-      // Top-left & bottom-left architectural rooftop blocks
-      this.drawCityBlock(ctx, 28, Math.max(82, outerTop - 135), outerLeft - 68, 104);
-      this.drawCityBlock(ctx, 28, outerBottom + 24, outerLeft - 68, Math.min(118, lay.height - outerBottom - 54));
+    // Subtle crisp asphalt-to-concrete transition lip
+    ctx.fillStyle = '#474F5E';
+    ctx.fillRect(0, lay.asphaltBottom - 3, lay.width, 3);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+    ctx.fillRect(0, lay.asphaltBottom, lay.width, 2);
+
+    // Band 1B: Stone Sidewalk Plaza
+    const swGrad = ctx.createLinearGradient(0, lay.sidewalkTop, 0, lay.sidewalkBottom);
+    swGrad.addColorStop(0, '#C8CDD6');
+    swGrad.addColorStop(0.25, '#D7DCE4');
+    swGrad.addColorStop(1, '#CFD4DD');
+    ctx.fillStyle = swGrad;
+    ctx.fillRect(0, lay.sidewalkTop, lay.width, lay.sidewalkBottom - lay.sidewalkTop);
+
+    // Sidewalk stone tile pattern
+    ctx.strokeStyle = 'rgba(148, 156, 170, 0.35)';
+    ctx.lineWidth = 1;
+    const tileW = 36;
+    const tileH = 18;
+    for (let row = 0; lay.sidewalkTop + row * tileH < lay.sidewalkBottom - 6; row++) {
+      const y = lay.sidewalkTop + row * tileH;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(lay.width, y);
+      ctx.stroke();
+      const offset = (row % 2) * (tileW / 2);
+      for (let x = offset; x < lay.width; x += tileW) {
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(x, Math.min(y + tileH, lay.sidewalkBottom - 6));
+        ctx.stroke();
+      }
     }
-    if (lay.width - outerRight > 150) {
-      // Top-right & bottom-right architectural rooftop blocks
-      this.drawCityBlock(ctx, outerRight + 40, Math.max(82, outerTop - 135), lay.width - outerRight - 68, 104);
-      this.drawCityBlock(
-        ctx,
-        outerRight + 40,
-        outerBottom + 24,
-        lay.width - outerRight - 68,
-        Math.min(118, lay.height - outerBottom - 54)
-      );
-    }
 
-    // Grand concrete plaza surrounding the central terminal & ring road
-    const apronPad = rw * 0.52;
-    const ax = lay.civLeft - apronPad;
-    const ay = Math.min(lay.terminalY - 14, lay.civTop - apronPad);
-    const aw = lay.civRight - lay.civLeft + apronPad * 2;
-    const ah = lay.civBottom + apronPad - ay;
+    // Crisp 3D Beveled White Sidewalk Curb overhanging the dark asphalt
+    ctx.fillStyle = '#F2F5F9';
+    ctx.fillRect(0, lay.sidewalkBottom - 8, lay.width, 6);
+    ctx.fillStyle = '#BCC3CE';
+    ctx.fillRect(0, lay.sidewalkBottom - 2, lay.width, 4);
+    ctx.fillStyle = 'rgba(24, 30, 42, 0.25)';
+    ctx.fillRect(0, lay.sidewalkBottom + 2, lay.width, 4);
 
-    ctx.fillStyle = '#EFECE3';
-    this.roundRect(ctx, ax, ay, aw, ah, 24);
-    ctx.fill();
-    ctx.strokeStyle = '#CFCBC0';
-    ctx.lineWidth = 2;
-    ctx.stroke();
+    // Band 1A: Warm Stylized 3D European Brick Townhouses along the top!
+    this.drawTownhouseFacade(ctx, lay);
+
+    // Bright Trimmed Boxwood Hedges on left & right sidewalk edges
+    this.drawTrimmedHedge(ctx, -10, lay.sidewalkBottom - 28, Math.max(54, lay.signX - 48), 24);
+    this.drawTrimmedHedge(
+      ctx,
+      Math.min(lay.width - 48, lay.doorX + 46),
+      lay.sidewalkBottom - 28,
+      Math.max(60, lay.width - (lay.doorX + 38)),
+      24
+    );
   }
 
-  private drawCityBlock(
+  private drawTownhouseFacade(ctx: CanvasRenderingContext2D, lay: BoardLayout): void {
+    const bh = lay.buildingBottom;
+
+    // Base warm cream-stone backdrop
+    ctx.fillStyle = '#C97245';
+    ctx.fillRect(0, 0, lay.width, bh);
+
+    // Divide top facade into cozy architectural townhome wings centered around the stage
+    const wingW = lay.isMobile ? 160 : 230;
+    const centerLeft = Math.floor(lay.width / 2 - wingW * 0.6);
+    const centerRight = centerLeft + wingW;
+
+    // Left sage-green / olive townhouse wing
+    this.drawBuildingWing(ctx, 0, 0, Math.max(120, centerLeft), bh, '#6C9476', '#567B60', 'left');
+    // Center terracotta brick hero townhouse (with arched front door & steps!)
+    this.drawBuildingWing(ctx, centerLeft, 0, wingW, bh, '#D87A4A', '#BC6134', 'center');
+    // Right honey-orange townhouse wing (with passenger emergence archway!)
+    this.drawBuildingWing(
+      ctx,
+      centerRight,
+      0,
+      Math.max(120, lay.width - centerRight),
+      bh,
+      '#E38C4D',
+      '#C97336',
+      'right'
+    );
+
+    // Passenger Emergence Archway precisely at lay.doorX!
+    const archW = lay.isMobile ? 36 : 44;
+    const archH = Math.min(bh - 14, lay.isMobile ? 54 : 62);
+    const ax = lay.doorX - archW / 2;
+    const ay = bh - archH;
+
+    // Cream outer stone arch frame
+    ctx.fillStyle = '#F7EFE2';
+    ctx.beginPath();
+    ctx.arc(lay.doorX, ay + archW / 2, archW / 2 + 5, Math.PI, 0);
+    ctx.lineTo(ax + archW + 5, bh);
+    ctx.lineTo(ax - 5, bh);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#C8B8A2';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Dark cozy interior doorway recess (passengers emerge from here!)
+    ctx.fillStyle = '#3B2822';
+    ctx.beginPath();
+    ctx.arc(lay.doorX, ay + archW / 2, archW / 2, Math.PI, 0);
+    ctx.lineTo(ax + archW, bh);
+    ctx.lineTo(ax, bh);
+    ctx.closePath();
+    ctx.fill();
+
+    // Warm interior doorway light floor threshold
+    ctx.fillStyle = '#E8DFD1';
+    ctx.fillRect(ax - 4, bh - 4, archW + 8, 5);
+
+    // Facade bottom drop shadow on stone sidewalk
+    const facadeShadow = ctx.createLinearGradient(0, bh, 0, bh + 12);
+    facadeShadow.addColorStop(0, 'rgba(38, 28, 22, 0.24)');
+    facadeShadow.addColorStop(1, 'rgba(38, 28, 22, 0)');
+    ctx.fillStyle = facadeShadow;
+    ctx.fillRect(0, bh, lay.width, 12);
+  }
+
+  private drawBuildingWing(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    wallColor: string,
+    brickShadow: string,
+    kind: 'left' | 'center' | 'right'
+  ): void {
+    if (w <= 4) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+    ctx.clip();
+
+    // Main wall gradient
+    const g = ctx.createLinearGradient(x, y, x, y + h);
+    g.addColorStop(0, brickShadow);
+    g.addColorStop(0.22, wallColor);
+    g.addColorStop(1, wallColor);
+    ctx.fillStyle = g;
+    ctx.fillRect(x, y, w, h);
+
+    // Subtle stylized horizontal masonry courses
+    ctx.fillStyle = 'rgba(255, 248, 235, 0.08)';
+    for (let by = 10; by < h - 10; by += 14) {
+      ctx.fillRect(x, by, w, 2);
+    }
+
+    // Cream architectural molding ledge
+    ctx.fillStyle = '#F6EDE0';
+    ctx.fillRect(x, h * 0.44, w, 6);
+    ctx.fillStyle = 'rgba(60, 35, 20, 0.18)';
+    ctx.fillRect(x, h * 0.44 + 6, w, 3);
+
+    // Stone foundation plinth at bottom
+    ctx.fillStyle = '#E5DACB';
+    ctx.fillRect(x, h - 9, w, 9);
+
+    // Arched blue-shuttered cozy windows
+    const winW = 24;
+    const winH = 30;
+    const winY = Math.max(8, h - 46);
+    const step = 54;
+    for (let wx = x + 28; wx < x + w - 24; wx += step) {
+      // Skip center door zone on center wing
+      if (kind === 'center' && Math.abs(wx - (x + w / 2)) < 36) continue;
+      this.drawTownhouseWindow(ctx, wx - winW / 2, winY, winW, winH);
+      // Upper floor window peek
+      if (h > 84) {
+        this.drawTownhouseWindow(ctx, wx - winW / 2, Math.max(-6, winY - 48), winW, 26);
+      }
+    }
+
+    // Hero wooden arched front door + stone steps + potted shrubs in center building
+    if (kind === 'center') {
+      const cx = x + w / 2;
+      const dw = 36;
+      const dh = Math.min(h - 16, 54);
+      const dy = h - dh;
+
+      // Cream door frame
+      ctx.fillStyle = '#FAF3E7';
+      this.roundRect(ctx, cx - dw / 2 - 5, dy - 4, dw + 10, dh + 4, 18);
+      ctx.fill();
+
+      // Warm mahogany door
+      ctx.fillStyle = '#7C3824';
+      this.roundRect(ctx, cx - dw / 2, dy, dw, dh, 14);
+      ctx.fill();
+      ctx.strokeStyle = '#572415';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Golden doorknob
+      ctx.fillStyle = '#FDE047';
+      ctx.beginPath();
+      ctx.arc(cx + dw * 0.24, dy + dh * 0.56, 3, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Stone front steps
+      ctx.fillStyle = '#F2EBE0';
+      ctx.fillRect(cx - dw / 2 - 6, h - 7, dw + 12, 7);
+
+      // Cute potted green shrubs flanking door
+      for (const sx of [cx - dw / 2 - 14, cx + dw / 2 + 14]) {
+        ctx.fillStyle = '#C2673A';
+        ctx.fillRect(sx - 7, h - 12, 14, 11);
+        ctx.fillStyle = '#4CA633';
+        ctx.beginPath();
+        ctx.arc(sx, h - 16, 9, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#7EE052';
+        ctx.beginPath();
+        ctx.arc(sx - 2.5, h - 18.5, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Crisp wing divider shadow
+    ctx.fillStyle = 'rgba(40, 26, 18, 0.18)';
+    ctx.fillRect(x + w - 3, y, 3, h);
+    ctx.restore();
+  }
+
+  private drawTownhouseWindow(
     ctx: CanvasRenderingContext2D,
     x: number,
     y: number,
     w: number,
     h: number
   ): void {
-    if (w < 60 || h < 54) return;
+    // Cream outer sill & frame
+    ctx.fillStyle = '#F7EFE2';
+    this.roundRect(ctx, x - 3, y - 3, w + 6, h + 6, 8);
+    ctx.fill();
+
+    // Periwinkle-blue recessed glass
+    const wg = ctx.createLinearGradient(x, y, x, y + h);
+    wg.addColorStop(0, '#3D6196');
+    wg.addColorStop(1, '#6389BE');
+    ctx.fillStyle = wg;
+    this.roundRect(ctx, x, y, w, h, 6);
+    ctx.fill();
+
+    // Window cross mullions
+    ctx.strokeStyle = '#F7EFE2';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(x + w / 2, y);
+    ctx.lineTo(x + w / 2, y + h);
+    ctx.moveTo(x, y + h * 0.52);
+    ctx.lineTo(x + w, y + h * 0.52);
+    ctx.stroke();
+
+    // White stone windowsill
+    ctx.fillStyle = '#FFF9F0';
+    this.roundRect(ctx, x - 5, y + h + 1, w + 10, 5, 2);
+    ctx.fill();
+  }
+
+  private drawTrimmedHedge(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number
+  ): void {
+    if (w < 20) return;
     ctx.save();
-    // Sidewalk base
-    ctx.fillStyle = '#E6E4DA';
-    this.roundRect(ctx, x, y, w, h, 14);
+    // Terracotta planter rim
+    ctx.fillStyle = '#B87B50';
+    this.roundRect(ctx, x, y + h - 7, w, 10, 4);
     ctx.fill();
+    // Main lush green hedge body
+    ctx.fillStyle = '#4DA232';
+    this.roundRect(ctx, x + 2, y, w - 4, h - 2, 10);
+    ctx.fill();
+    // Sunlit top bevel highlight
+    ctx.fillStyle = '#7CE052';
+    this.roundRect(ctx, x + 6, y + 2, w - 12, Math.max(6, h * 0.42), 7);
+    ctx.fill();
+    ctx.restore();
+  }
 
-    // Two clean architectural roofs inside block
-    const gap = 12;
-    const b1W = Math.floor((w - 28 - gap) * 0.56);
-    const b2W = w - 28 - gap - b1W;
-    const bh = h - 24;
+  private drawCurbTrafficSignal(ctx: CanvasRenderingContext2D, lay: BoardLayout): void {
+    const sx = Math.max(18, lay.signX - 38);
+    if (sx < 14 || lay.width < 520) return;
+    const sy = lay.asphaltTop + 14;
+    const isGreen =
+      this.priorityWaveTimer > 0 ||
+      this.lightPhase === 'EW_GREEN' ||
+      this.lightPhase === 'EW_YELLOW';
+    const isYellow = this.priorityWaveTimer <= 0 && this.lightPhase === 'EW_YELLOW';
 
-    // Building 1 shadow & roof
-    ctx.fillStyle = 'rgba(28, 35, 43, 0.10)';
-    this.roundRect(ctx, x + 17, y + 16, b1W, bh, 8);
+    ctx.save();
+    ctx.fillStyle = '#1E293B';
+    this.roundRect(ctx, sx - 7, sy, 14, 34, 5);
     ctx.fill();
-    ctx.fillStyle = '#F6F4EE';
-    this.roundRect(ctx, x + 14, y + 12, b1W, bh, 8);
-    ctx.fill();
-    ctx.strokeStyle = '#D3CEC2';
+    ctx.strokeStyle = '#94A3B8';
     ctx.lineWidth = 1.5;
     ctx.stroke();
-    // Skylight detail
-    ctx.fillStyle = '#CBD5E1';
-    this.roundRect(ctx, x + 24, y + 22, Math.max(18, b1W - 20), Math.max(12, bh * 0.32), 4);
-    ctx.fill();
 
-    // Building 2 shadow & roof
-    if (b2W > 36) {
-      const bx2 = x + 14 + b1W + gap;
-      ctx.fillStyle = 'rgba(28, 35, 43, 0.10)';
-      this.roundRect(ctx, bx2 + 3, y + 16, b2W, bh, 8);
-      ctx.fill();
-      ctx.fillStyle = '#ECEAE2';
-      this.roundRect(ctx, bx2, y + 12, b2W, bh, 8);
-      ctx.fill();
-      ctx.strokeStyle = '#D3CEC2';
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  private drawRoadNetwork(ctx: CanvasRenderingContext2D, lay: BoardLayout): void {
-    const rw = lay.roadWidth;
-    const outerLeft = lay.gridX - rw;
-    const outerTop = lay.gridY - rw;
-    const outerW = lay.gridW + rw * 2;
-    const outerH = lay.gridH + rw * 2;
-
-    // Cross-avenue extensions: East-West full width, Southbound avenues cleanly starting from outerTop (never behind Terminal!)
-    ctx.fillStyle = '#2E353E';
-    ctx.fillRect(0, outerTop, lay.width, rw);
-    ctx.fillRect(0, lay.gridY + lay.gridH, lay.width, rw);
-    ctx.fillRect(outerLeft, outerTop, rw, lay.height - outerTop);
-    ctx.fillRect(lay.gridX + lay.gridW, outerTop, rw, lay.height - outerTop);
-
-    // Main perimeter asphalt ring
-    ctx.fillStyle = '#2E353E';
-    this.roundRect(ctx, outerLeft, outerTop, outerW, outerH, 18);
-    ctx.fill();
-
-    // Subtle curb highlights
-    ctx.strokeStyle = '#47515E';
-    ctx.lineWidth = 2;
-    this.roundRect(ctx, outerLeft, outerTop, outerW, outerH, 18);
-    ctx.stroke();
-
-    // Dashed lane divider between inner BRT transit lane and outer civilian boulevard
-    ctx.save();
-    ctx.strokeStyle = 'rgba(244, 241, 232, 0.42)';
-    ctx.lineWidth = 2;
-    ctx.setLineDash([12, 10]);
-    const midOff = rw * 0.56;
-    this.roundRect(
-      ctx,
-      lay.gridX - midOff,
-      lay.gridY - midOff,
-      lay.gridW + midOff * 2,
-      lay.gridH + midOff * 2,
-      12
-    );
-    ctx.stroke();
-
-    // Outer avenue centerlines extending to edges
+    // Red
+    ctx.fillStyle = !isGreen ? '#EF4444' : '#451A1A';
     ctx.beginPath();
-    ctx.moveTo(0, lay.civTop);
-    ctx.lineTo(outerLeft - 14, lay.civTop);
-    ctx.moveTo(outerLeft + outerW + 14, lay.civTop);
-    ctx.lineTo(lay.width, lay.civTop);
-
-    ctx.moveTo(0, lay.civBottom);
-    ctx.lineTo(outerLeft - 14, lay.civBottom);
-    ctx.moveTo(outerLeft + outerW + 14, lay.civBottom);
-    ctx.lineTo(lay.width, lay.civBottom);
-
-    // Southbound avenue centerlines
-    ctx.moveTo(lay.civLeft, outerTop + outerH + 12);
-    ctx.lineTo(lay.civLeft, lay.height);
-    ctx.moveTo(lay.civRight, outerTop + outerH + 12);
-    ctx.lineTo(lay.civRight, lay.height);
-    ctx.stroke();
-    ctx.restore();
-
-    // Painted golden-amber BRT transit lane stripes near the terminal exit ramp
-    ctx.save();
-    ctx.strokeStyle = 'rgba(245, 158, 11, 0.45)';
-    ctx.lineWidth = 2;
+    ctx.arc(sx, sy + 8, 3.6, 0, Math.PI * 2);
+    ctx.fill();
+    // Yellow
+    ctx.fillStyle = isYellow ? '#FACC15' : '#423712';
     ctx.beginPath();
-    ctx.moveTo(lay.brtLeft, lay.brtTop);
-    ctx.lineTo(lay.width, lay.brtTop);
-    ctx.stroke();
+    ctx.arc(sx, sy + 17, 3.6, 0, Math.PI * 2);
+    ctx.fill();
+    // Green
+    ctx.fillStyle = isGreen && !isYellow ? '#22C55E' : '#143822';
+    ctx.beginPath();
+    ctx.arc(sx, sy + 26, 3.6, 0, Math.PI * 2);
+    ctx.fill();
     ctx.restore();
-
-    // Zebra crosswalks at the 4 main boulevard corners
-    const corners: Array<[number, number]> = [
-      [lay.civLeft, lay.gridY - 8],
-      [lay.civRight, lay.gridY - 8],
-      [lay.civLeft, lay.gridY + lay.gridH + 8],
-      [lay.civRight, lay.gridY + lay.gridH + 8],
-    ];
-    ctx.fillStyle = 'rgba(244, 241, 232, 0.55)';
-    for (const [cx, cy] of corners) {
-      for (let s = -2; s <= 2; s++) {
-        ctx.fillRect(cx + s * 6 - 2, cy - 4, 3.5, 8);
-      }
-    }
   }
 
-  private drawTrafficLights(ctx: CanvasRenderingContext2D, lay: BoardLayout): void {
-    const nsColor =
-      this.lightPhase === 'NS_GREEN'
-        ? '#22C55E'
-        : this.lightPhase === 'NS_YELLOW'
-          ? '#FACC15'
-          : '#EF4444';
-    const ewColor =
-      this.lightPhase === 'EW_GREEN'
-        ? '#22C55E'
-        : this.lightPhase === 'EW_YELLOW'
-          ? '#FACC15'
-          : '#EF4444';
-
-    const posts: Array<{ x: number; y: number; color: string }> = [
-      { x: lay.gridX - 10, y: lay.gridY - 10, color: ewColor },
-      { x: lay.gridX + lay.gridW + 10, y: lay.gridY - 10, color: nsColor },
-      { x: lay.gridX - 10, y: lay.gridY + lay.gridH + 10, color: nsColor },
-      { x: lay.gridX + lay.gridW + 10, y: lay.gridY + lay.gridH + 10, color: ewColor },
-    ];
-
-    for (const p of posts) {
-      ctx.save();
-      // Gantry housing
-      ctx.fillStyle = '#1E252D';
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, 7.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#94A3B8';
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-
-      // Active signal lamp
-      ctx.fillStyle = p.color;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, 4.2, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Priority wave ring pulse
-      if (this.priorityWaveTimer > 0) {
-        const pulse = (this.elapsed * 2.5) % 1;
-        ctx.strokeStyle = `rgba(34, 197, 94, ${(1 - pulse) * 0.7})`;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, 8 + pulse * 10, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-  }
-
-  private drawCivilianTraffic(ctx: CanvasRenderingContext2D, lay: BoardLayout): void {
+  private drawTitleCurbTraffic(ctx: CanvasRenderingContext2D, lay: BoardLayout): void {
+    const laneY = lay.asphaltBottom - 20;
     for (const car of this.trafficCars) {
-      const sample = this.sampleRectLoop(
-        car.dist,
-        lay.civLeft,
-        lay.civRight,
-        lay.civTop,
-        lay.civBottom
-      );
       ctx.save();
-      ctx.translate(sample.x, sample.y);
-      ctx.rotate(sample.angle);
-
-      const hw = car.length / 2;
-      const hh = car.width / 2;
-
-      // Shadow
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.32)';
-      this.roundRect(ctx, -hw + 2, -hh + 3, car.length, car.width, 4);
+      ctx.translate(car.x, laneY);
+      // Contact shadow
+      ctx.fillStyle = 'rgba(15, 23, 36, 0.34)';
+      this.roundRect(ctx, -car.length / 2 + 2, -car.width / 2 + 5, car.length, car.width, 7);
       ctx.fill();
-
-      // Car body
+      // Lower 3D flank
+      ctx.fillStyle = car.darkColor;
+      this.roundRect(ctx, -car.length / 2, -car.width / 2 + 4, car.length, car.width, 7);
+      ctx.fill();
+      // Top glossy chassis
       ctx.fillStyle = car.color;
-      this.roundRect(ctx, -hw, -hh, car.length, car.width, 4);
+      this.roundRect(ctx, -car.length / 2, -car.width / 2, car.length, car.width, 7);
       ctx.fill();
-
+      ctx.strokeStyle = '#152744';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      // Roof
+      ctx.fillStyle = car.roofColor;
+      this.roundRect(ctx, -car.length * 0.25, -car.width * 0.36, car.length * 0.45, car.width * 0.72, 4);
+      ctx.fill();
       // Windshield
       ctx.fillStyle = '#1E293B';
-      this.roundRect(ctx, hw - 9, -hh + 2, 5, car.width - 4, 1.5);
+      this.roundRect(ctx, car.length * 0.22, -car.width * 0.36, 6, car.width * 0.72, 2);
       ctx.fill();
-
-      // Roof cabin
-      ctx.fillStyle = car.roofColor;
-      this.roundRect(ctx, -hw + 4, -hh + 2.5, car.length - 13, car.width - 5, 2.5);
-      ctx.fill();
-
-      // Taxi roof sign
-      if (car.type === 'taxi') {
-        ctx.fillStyle = '#111827';
-        ctx.fillRect(-3, -3, 4, 6);
-      }
-
-      // Headlights
-      ctx.fillStyle = '#FEF08A';
-      ctx.fillRect(hw - 1.5, -hh + 2, 2, 3);
-      ctx.fillRect(hw - 1.5, hh - 5, 2, 3);
-
-      // Glowing brake lights when yielding to traffic or red lights!
-      if (car.braking) {
-        ctx.fillStyle = '#FF3B30';
-        ctx.fillRect(-hw - 1.5, -hh + 1.5, 3, 4);
-        ctx.fillRect(-hw - 1.5, hh - 5.5, 3, 4);
-      }
-
       ctx.restore();
     }
   }
 
-  private drawTitleShowcaseDepot(ctx: CanvasRenderingContext2D, lay: BoardLayout): void {
-    // Sunlit stylized depot centerpiece with looping demo buses for Title Screen atmosphere
-    ctx.fillStyle = '#38414B';
-    this.roundRect(ctx, lay.gridX, lay.gridY, lay.gridW, lay.gridH, 12);
-    ctx.fill();
-    ctx.strokeStyle = '#535F6D';
-    ctx.lineWidth = 2;
-    ctx.stroke();
+  /**
+   * Draws the tilted diagonal boarding bays ('P' active bays and glossy green '+' VIP bays)
+   * on the dark asphalt curb, plus any physically arrived parked buses showing visible white seats!
+   */
+  private drawBoardingBays(ctx: CanvasRenderingContext2D, lay: BoardLayout): void {
+    const openVisualBays = this.boardingSim.bays.filter((b) => b === null).length;
+    const remainingTotal = this.boardingSim.getRemainingVisiblePassengers();
+    const isWarning = openVisualBays <= 1 && remainingTotal > 0;
 
-    // Subtle painted depot lanes
-    ctx.strokeStyle = 'rgba(244, 241, 232, 0.14)';
-    ctx.lineWidth = 1;
-    for (let c = 1; c < 5; c++) {
-      const x = lay.gridX + c * lay.cellSize;
-      ctx.beginPath();
-      ctx.moveTo(x, lay.gridY + 8);
-      ctx.lineTo(x, lay.gridY + lay.gridH - 8);
+    for (let i = 0; i < lay.baySlots.length; i++) {
+      const slot = lay.baySlots[i];
+      const parked = slot.unlocked ? (this.boardingSim.bays[i] ?? null) : null;
+      const incoming =
+        slot.unlocked &&
+        !parked &&
+        this.transitBuses.some((tb) => tb.kind === 'to_bay' && tb.bayIndex === i);
+      const activelyBoarding = parked !== null && parked.inFlight > 0;
+
+      ctx.save();
+      ctx.translate(slot.cx, slot.cy);
+      ctx.rotate(slot.angle);
+
+      const hw = slot.w / 2;
+      const hh = slot.h / 2;
+
+      // Dark recessed asphalt bay tint
+      ctx.fillStyle = activelyBoarding
+        ? 'rgba(52, 211, 153, 0.22)'
+        : !slot.unlocked
+          ? 'rgba(30, 38, 50, 0.38)'
+          : isWarning && !parked
+            ? 'rgba(249, 115, 22, 0.22)'
+            : 'rgba(30, 38, 50, 0.26)';
+      this.roundRect(ctx, -hw, -hh, slot.w, slot.h, 8);
+      ctx.fill();
+
+      // Crisp dashed bay outline (just like Screenshot 3!)
+      ctx.strokeStyle = activelyBoarding
+        ? '#4ADE80'
+        : !slot.unlocked
+          ? this.hoveredLockedBay
+            ? '#86EFAC'
+            : 'rgba(203, 213, 225, 0.42)'
+          : incoming
+            ? '#FDE047'
+            : 'rgba(226, 232, 240, 0.56)';
+      ctx.lineWidth = activelyBoarding ? 2.6 : 2;
+      ctx.setLineDash([7, 5]);
+      this.roundRect(ctx, -hw, -hh, slot.w, slot.h, 8);
       ctx.stroke();
-    }
-    for (let r = 1; r < 5; r++) {
-      const y = lay.gridY + r * lay.cellSize;
-      ctx.beginPath();
-      ctx.moveTo(lay.gridX + 8, y);
-      ctx.lineTo(lay.gridX + lay.gridW - 8, y);
-      ctx.stroke();
-    }
+      ctx.setLineDash([]);
 
-    // Looping demo buses around the BRT ring
-    for (const db of this.titleDemoBuses) {
-      const sample = this.sampleRectLoop(
-        db.dist,
-        lay.brtLeft,
-        lay.brtRight,
-        lay.brtTop,
-        lay.brtBottom
-      );
-      this.drawStylizedBus(
-        ctx,
-        sample.x,
-        sample.y,
-        db.length,
-        24,
-        sample.angle,
-        db.color,
-        db.length > 60 ? 6 : 4,
-        0,
-        false,
-        false,
-        false,
-        false
-      );
-    }
-  }
-
-  private drawTerminal(ctx: CanvasRenderingContext2D, lay: BoardLayout, state: PuzzleState): void {
-    // Architectural concrete terminal platform
-    ctx.save();
-    ctx.fillStyle = '#F7F5EE';
-    this.roundRect(ctx, lay.terminalX, lay.terminalY, lay.terminalW, lay.terminalH, 14);
-    ctx.fill();
-    ctx.strokeStyle = '#C9C4B8';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-
-    // Top commuter queue lane strip
-    const queueBarH = lay.width < 640 ? 34 : 40;
-    ctx.fillStyle = '#ECE9DF';
-    this.roundRect(ctx, lay.terminalX + 10, lay.terminalY + 8, lay.terminalW - 20, queueBarH, 9);
-    ctx.fill();
-
-    // Turnstile / front-batch indicator on the left
-    const frontColor = this.visualQueue[0];
-    let frontBatchCount = 0;
-    if (frontColor) {
-      while (
-        frontBatchCount < this.visualQueue.length &&
-        this.visualQueue[frontBatchCount] === frontColor
-      ) {
-        frontBatchCount++;
-      }
-    }
-
-    const cy = lay.terminalY + 8 + queueBarH / 2;
-    let startX = lay.terminalX + 76;
-
-    if (frontColor) {
-      const fTheme = BUS_THEMES[frontColor];
-      const badgeW = lay.width < 640 ? 78 : 90;
-      ctx.fillStyle = fTheme.fill;
-      this.roundRect(ctx, lay.terminalX + 14, lay.terminalY + 12, badgeW, queueBarH - 8, 6);
-      ctx.fill();
-      this.drawColorSymbol(ctx, lay.terminalX + 27, cy, 4.2, fTheme.symbol, fTheme.text);
-      ctx.fillStyle = fTheme.text;
-      ctx.font = '700 11px "JetBrains Mono", "Noto Sans SC", monospace';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(`${fTheme.routeCode} ×${frontBatchCount}`, lay.terminalX + 36, cy + 0.5);
-      startX = lay.terminalX + 24 + badgeW;
-    } else {
-      ctx.fillStyle = '#059669';
-      this.roundRect(ctx, lay.terminalX + 14, lay.terminalY + 12, 54, queueBarH - 8, 6);
-      ctx.fill();
-      ctx.fillStyle = '#FAF9F5';
-      ctx.font = '700 11px "Noto Sans SC", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('已清零', lay.terminalX + 41, cy);
-    }
-
-    // Draw waiting commuter queue
-    const maxVisible = Math.min(
-      this.visualQueue.length,
-      Math.max(4, Math.floor((lay.terminalX + lay.terminalW - startX - 58) / 17))
-    );
-
-    for (let i = 0; i < maxVisible; i++) {
-      const pColor = this.visualQueue[i];
-      const theme = BUS_THEMES[pColor];
-      const px = startX + i * 17;
-      const bob = i === 0 ? Math.sin(this.elapsed * 6) * 1.8 : 0;
-
-      // Subtle shadow
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.16)';
-      ctx.beginPath();
-      ctx.ellipse(px, cy + 7, 6.5, 3, 0, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Shoulders
-      ctx.fillStyle = theme.fill;
-      ctx.beginPath();
-      ctx.arc(px, cy + bob, i === 0 ? 8 : 6.8, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = i === 0 ? '#1C232B' : 'rgba(255,255,255,0.85)';
-      ctx.lineWidth = i === 0 ? 2 : 1.3;
-      ctx.stroke();
-
-      // Head dot / route symbol on front passenger
-      if (i === 0) {
-        this.drawColorSymbol(ctx, px, cy + bob, 3.6, theme.symbol, theme.text);
-      } else {
-        ctx.fillStyle = '#FAF9F5';
+      if (!slot.unlocked) {
+        // Glossy green '+' circle badge for unlockable VIP bay!
+        const r = lay.isMobile ? 12.5 : 14;
+        ctx.save();
+        ctx.rotate(-slot.angle); // Keep '+' crisp & upright
+        ctx.fillStyle = '#14532D';
         ctx.beginPath();
-        ctx.arc(px, cy - 1.2 + bob, 2.3, 0, Math.PI * 2);
+        ctx.arc(0, 2, r, 0, Math.PI * 2);
         ctx.fill();
-      }
-    }
 
-    // Remaining count at right end of queue strip
-    if (this.visualQueue.length > 0 && frontColor) {
-      const theme = BUS_THEMES[frontColor];
-      const rightX = lay.terminalX + lay.terminalW - 18;
-      ctx.fillStyle = theme.fill;
-      ctx.font = '700 12px "JetBrains Mono", "Noto Sans SC", monospace';
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(`余${this.visualQueue.length}人`, rightX, cy);
-    } else {
-      ctx.fillStyle = '#059669';
-      ctx.font = '700 12px "Noto Sans SC", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('全部乘客已安全发车', lay.terminalX + lay.terminalW / 2 + 20, cy);
-    }
+        const pg = ctx.createLinearGradient(0, -r, 0, r);
+        pg.addColorStop(0, '#5EE82A');
+        pg.addColorStop(1, '#22B50E');
+        ctx.fillStyle = pg;
+        ctx.beginPath();
+        ctx.arc(0, 0, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#14532D';
+        ctx.lineWidth = 2;
+        ctx.stroke();
 
-    // Draw Boarding Bays
-    const isWarning = state.bays.filter((b) => b === null).length === 1 && state.passengers.length > 0;
-
-    for (let i = 0; i < lay.bayPositions.length; i++) {
-      const slot = lay.bayPositions[i];
-      const parked = this.visualBays[i];
-      const isEmergencySlot = i >= 4;
-
-      // Asphalt bay pocket
-      ctx.fillStyle = parked ? '#343C46' : isWarning ? '#443832' : '#3C454F';
-      this.roundRect(ctx, slot.x, slot.y, slot.w, slot.h, 8);
-      ctx.fill();
-
-      // Bay border (golden dashed for VIP bay, amber pulse when down to last bay)
-      ctx.strokeStyle = isEmergencySlot
-        ? '#F59E0B'
-        : !parked && isWarning
-          ? '#F97316'
-          : 'rgba(244, 241, 232, 0.35)';
-      ctx.lineWidth = isEmergencySlot ? 2 : 1.5;
-      ctx.stroke();
-
-      if (!parked || !parked.arrived) {
-        // Empty bay label
-        ctx.fillStyle = isEmergencySlot ? '#FBBF24' : 'rgba(244, 241, 232, 0.52)';
-        ctx.font = '700 11px "JetBrains Mono", sans-serif';
+        // Razor-sharp white plus sign
+        const barLen = r * 1.05;
+        const barThick = 3.4;
+        ctx.fillStyle = '#FFFFFF';
+        this.roundRect(ctx, -barLen / 2, -barThick / 2, barLen, barThick, 1.5);
+        ctx.fill();
+        this.roundRect(ctx, -barThick / 2, -barLen / 2, barThick, barLen, 1.5);
+        ctx.fill();
+        ctx.restore();
+      } else if (!parked) {
+        // Painted 'P' watermark (or '进站' when bus incoming)
+        ctx.fillStyle = incoming ? '#FDE047' : 'rgba(226, 232, 240, 0.52)';
+        ctx.font = incoming
+          ? '800 11px "Noto Sans SC", sans-serif'
+          : '900 19px "Plus Jakarta Sans", sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(isEmergencySlot ? 'VIP泊位' : `P${i + 1}`, slot.x + slot.w / 2, slot.y + slot.h / 2);
-      } else {
-        // Draw parked bus horizontally neatly inside bay
-        const bw = Math.min(slot.w - 10, parked.length === 4 ? 64 : parked.length === 3 ? 58 : 50);
-        const bh = Math.min(slot.h - 14, 28);
-        this.drawStylizedBus(
+        ctx.fillText(incoming ? '进站' : 'P', 0, 1);
+      }
+      ctx.restore();
+
+      // Draw physically parked bus inside angled bay WITH visible white seats & seated passengers!
+      if (parked) {
+        const busLen = Math.min(slot.h + 8, parked.length === 4 ? 76 : parked.length === 3 ? 68 : 60);
+        const busWid = Math.min(slot.w - 6, 40);
+        this.drawToy3DVehicle(
           ctx,
-          slot.x + slot.w / 2,
-          slot.y + slot.h / 2 - 4,
-          bw,
-          bh,
-          0,
+          slot.cx,
+          slot.cy,
+          busLen,
+          busWid,
+          -Math.PI / 2 + slot.angle,
           parked.color,
+          parked.length,
           parked.capacity,
           parked.boarded,
           false,
           false,
           false,
-          parked.length === 4
-        );
-
-        // Numeric boarding progress underneath parked bus
-        ctx.fillStyle = '#F8FAFC';
-        ctx.font = '700 10px "JetBrains Mono", monospace';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'bottom';
-        ctx.fillText(
-          `${parked.boarded}/${parked.capacity}`,
-          slot.x + slot.w / 2,
-          slot.y + slot.h - 2
+          true // show open-top seats & seated passenger heads!
         );
       }
+    }
+  }
+
+  /**
+   * Draws the iconic blue square bus-stop signpost (displaying live remaining count)
+   * and the L-shaped queue of shiny candy-colored 3D capsule-doll passengers emerging from the archway!
+   */
+  private drawBusStopSignAndQueue(ctx: CanvasRenderingContext2D, lay: BoardLayout): void {
+    const remainingTotal = this.boardingSim.getRemainingVisiblePassengers();
+
+    // 1. Iconic Blue Bus-Stop Signpost on left of sidewalk (matching '257' sign in Screenshot 3!)
+    const signSize = lay.isMobile ? 42 : 48;
+    const sx = lay.signX;
+    const sy = lay.signY - 10;
+
+    ctx.save();
+    // Ground shadow
+    ctx.fillStyle = 'rgba(20, 30, 48, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(sx, lay.sidewalkBottom - 10, 13, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Metal signpost pole
+    ctx.fillStyle = '#94A3B8';
+    ctx.fillRect(sx - 4, sy + signSize / 2 - 2, 8, lay.sidewalkBottom - 10 - (sy + signSize / 2 - 2));
+    ctx.fillStyle = '#CBD5E1';
+    ctx.fillRect(sx - 2, sy + signSize / 2 - 2, 3, lay.sidewalkBottom - 10 - (sy + signSize / 2 - 2));
+
+    // Blue glossy rounded square sign board
+    ctx.fillStyle = '#174EA6';
+    this.roundRect(ctx, sx - signSize / 2, sy - signSize / 2 + 3, signSize, signSize, 10);
+    ctx.fill();
+
+    const sg = ctx.createLinearGradient(sx, sy - signSize / 2, sx, sy + signSize / 2);
+    sg.addColorStop(0, '#449BFF');
+    sg.addColorStop(1, '#1E72E8');
+    ctx.fillStyle = sg;
+    this.roundRect(ctx, sx - signSize / 2, sy - signSize / 2, signSize, signSize, 10);
+    ctx.fill();
+
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.lineWidth = 2.6;
+    this.roundRect(ctx, sx - signSize / 2 + 2.5, sy - signSize / 2 + 2.5, signSize - 5, signSize - 5, 8);
+    ctx.stroke();
+
+    // Live remaining passenger counter inside sign
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = `900 ${remainingTotal >= 100 ? 15 : 18}px "JetBrains Mono", "Plus Jakarta Sans", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`${remainingTotal}`, sx, sy + 1);
+    ctx.restore();
+
+    // 2. L-Shaped Queue of Glossy 3D Capsule-Doll Passengers!
+    const queue = this.boardingSim.queue;
+    if (queue.length === 0) return;
+
+    const spacing = lay.isMobile ? 21 : 24;
+    const horizLen = Math.max(80, lay.doorX - lay.queueFrontX);
+    const maxHorizCount = Math.max(4, Math.floor(horizLen / spacing) + 1);
+    const maxVisible = Math.min(queue.length, maxHorizCount + 4);
+
+    // Draw from back to front so front passengers neatly overlap those behind in 2.5D!
+    for (let i = maxVisible - 1; i >= 0; i--) {
+      const color = queue[i];
+      let px: number;
+      let py: number;
+      if (i < maxHorizCount) {
+        px = lay.queueFrontX + i * spacing;
+        py = lay.queueY;
+      } else {
+        // Turn upward into the right-side brick townhouse archway (L-shaped queue!)
+        const depthIdx = i - maxHorizCount + 1;
+        px = lay.doorX;
+        py = lay.queueY - depthIdx * 14;
+      }
+      const bob = Math.sin(this.elapsed * 5.2 + i * 0.7) * (i === 0 ? 2.2 : 1.1);
+      this.drawToy3DPassenger(ctx, px, py, color, i === 0 ? 1.08 : 0.96, bob);
+    }
+  }
+
+  /**
+   * Draws a cute shiny candy-colored 3D capsule/peg-doll passenger (just like Screenshot 3!).
+   */
+  private drawToy3DPassenger(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    color: BusColor,
+    scale: number,
+    bobY: number
+  ): void {
+    const theme = BUS_THEMES[color];
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(scale, scale);
+
+    // Ground contact shadow
+    ctx.fillStyle = 'rgba(20, 30, 48, 0.28)';
+    ctx.beginPath();
+    ctx.ellipse(1, 9, 8.5, 4, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Little rounded legs/feet
+    ctx.fillStyle = theme.dark;
+    ctx.beginPath();
+    ctx.ellipse(-3, 7 + bobY * 0.4, 3.2, 2.5, 0, 0, Math.PI * 2);
+    ctx.ellipse(3, 7 + bobY * 0.4, 3.2, 2.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Rounded glossy candy torso
+    const bodyGrad = ctx.createLinearGradient(-7, -4 + bobY, 7, 7 + bobY);
+    bodyGrad.addColorStop(0, theme.roof);
+    bodyGrad.addColorStop(0.55, theme.fill);
+    bodyGrad.addColorStop(1, theme.dark);
+    ctx.fillStyle = bodyGrad;
+    this.roundRect(ctx, -7.5, -5 + bobY, 15, 13, 6.5);
+    ctx.fill();
+    ctx.strokeStyle = '#182742';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Shiny spherical toy head
+    const headY = -10.5 + bobY;
+    const headGrad = ctx.createRadialGradient(-2.5, headY - 2.5, 1, 0, headY, 8.5);
+    headGrad.addColorStop(0, '#FFFFFF');
+    headGrad.addColorStop(0.26, theme.roof);
+    headGrad.addColorStop(0.7, theme.fill);
+    headGrad.addColorStop(1, theme.dark);
+    ctx.fillStyle = headGrad;
+    ctx.beginPath();
+    ctx.arc(0, headY, 7.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#182742';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Specular glossy toy shine dot on head
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+    ctx.beginPath();
+    ctx.ellipse(-2.6, headY - 3, 2.3, 1.4, -0.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Optional Colorblind Mode crisp geometric symbol on torso
+    if (this.colorblindMode) {
+      this.drawColorSymbol(ctx, 0, 1.5 + bobY, 3.4, theme.symbol, '#FFFFFF');
     }
 
     ctx.restore();
   }
 
-  private drawDepotGrid(ctx: CanvasRenderingContext2D, lay: BoardLayout, state: PuzzleState): void {
-    // Depot asphalt island
+  private drawParkingLot(ctx: CanvasRenderingContext2D, lay: BoardLayout, state: PuzzleState): void {
+    // Subtle clean parking pad perimeter frame (keeps Screenshot 3's bright uncluttered concrete look!)
     ctx.save();
-    ctx.fillStyle = '#38414B';
-    this.roundRect(ctx, lay.gridX, lay.gridY, lay.gridW, lay.gridH, 12);
-    ctx.fill();
-
-    // Concrete perimeter curb
-    ctx.strokeStyle = '#C9C4B8';
-    ctx.lineWidth = 3;
-    this.roundRect(ctx, lay.gridX, lay.gridY, lay.gridW, lay.gridH, 12);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.52)';
+    ctx.lineWidth = 2;
+    this.roundRect(ctx, lay.gridX - 6, lay.gridY - 6, lay.gridW + 12, lay.gridH + 12, 16);
     ctx.stroke();
 
-    // Painted bay cell grid markings
-    ctx.strokeStyle = 'rgba(244, 241, 232, 0.14)';
-    ctx.lineWidth = 1;
-    for (let c = 1; c < state.cols; c++) {
-      const x = lay.gridX + c * lay.cellSize;
-      ctx.beginPath();
-      ctx.moveTo(x, lay.gridY + 6);
-      ctx.lineTo(x, lay.gridY + lay.gridH - 6);
-      ctx.stroke();
-    }
-    for (let r = 1; r < state.rows; r++) {
-      const y = lay.gridY + r * lay.cellSize;
-      ctx.beginPath();
-      ctx.moveTo(lay.gridX + 6, y);
-      ctx.lineTo(lay.gridX + lay.gridW - 6, y);
-      ctx.stroke();
-    }
-
-    // Roadwork obstacles (construction hazard barrier + cones)
+    // Construction Roadwork Barriers (toy-3D striped barricades + orange cones)
     for (const obs of state.obstacles) {
       const x = lay.gridX + obs.col * lay.cellSize;
       const y = lay.gridY + obs.row * lay.cellSize;
       const pad = lay.cellSize * 0.14;
       const size = lay.cellSize - pad * 2;
+      const cx = x + lay.cellSize / 2;
+      const cy = y + lay.cellSize / 2;
 
       ctx.save();
-      ctx.fillStyle = '#272E36';
-      this.roundRect(ctx, x + pad, y + pad, size, size, 7);
+      // Drop shadow
+      ctx.fillStyle = 'rgba(24, 34, 52, 0.25)';
+      this.roundRect(ctx, x + pad + 3, y + pad + 6, size, size, 9);
       ctx.fill();
 
-      // Diagonal amber/charcoal construction stripes
+      // Extruded base
+      ctx.fillStyle = '#92400E';
+      this.roundRect(ctx, x + pad, y + pad + 5, size, size, 9);
+      ctx.fill();
+
+      // Top yellow/black construction hazard slab
       ctx.save();
-      this.roundRect(ctx, x + pad + 2, y + pad + 2, size - 4, size - 4, 5);
+      this.roundRect(ctx, x + pad, y + pad, size, size, 9);
       ctx.clip();
-      ctx.fillStyle = '#F59E0B';
+      ctx.fillStyle = '#FACC15';
       ctx.fillRect(x + pad, y + pad, size, size);
-      ctx.strokeStyle = '#1E242B';
-      ctx.lineWidth = 6;
-      for (let d = -size; d < size * 2; d += 14) {
+      ctx.strokeStyle = '#1E293B';
+      ctx.lineWidth = 7;
+      for (let d = -size; d < size * 2; d += 15) {
         ctx.beginPath();
         ctx.moveTo(x + pad + d, y + pad);
         ctx.lineTo(x + pad + d - size, y + pad + size);
@@ -1737,21 +1829,27 @@ export class BusJamRenderer {
       }
       ctx.restore();
 
-      // Center safety cone icon
-      const cx = x + lay.cellSize / 2;
-      const cy = y + lay.cellSize / 2;
-      ctx.fillStyle = '#EA580C';
+      ctx.strokeStyle = '#182742';
+      ctx.lineWidth = 2;
+      this.roundRect(ctx, x + pad, y + pad, size, size, 9);
+      ctx.stroke();
+
+      // Cute glossy orange traffic cone on top
+      ctx.fillStyle = '#F97316';
       ctx.beginPath();
-      ctx.arc(cx, cy, lay.cellSize * 0.16, 0, Math.PI * 2);
+      ctx.arc(cx, cy, lay.cellSize * 0.19, 0, Math.PI * 2);
       ctx.fill();
+      ctx.strokeStyle = '#9A3412';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
       ctx.fillStyle = '#FFFFFF';
       ctx.beginPath();
-      ctx.arc(cx, cy, lay.cellSize * 0.07, 0, Math.PI * 2);
+      ctx.arc(cx, cy, lay.cellSize * 0.08, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
     }
 
-    // Underground Depot Tunnels
+    // Toy-3D Underground Garage Tunnels
     for (const tun of state.tunnels) {
       const x = lay.gridX + tun.col * lay.cellSize;
       const y = lay.gridY + tun.row * lay.cellSize;
@@ -1761,18 +1859,32 @@ export class BusJamRenderer {
       const cy = y + lay.cellSize / 2;
 
       ctx.save();
-      ctx.fillStyle = '#181E24';
-      this.roundRect(ctx, x + pad, y + pad, size, size, 8);
+      // Drop shadow + 3D concrete housing
+      ctx.fillStyle = 'rgba(20, 30, 48, 0.28)';
+      this.roundRect(ctx, x + pad + 2, y + pad + 6, size, size, 10);
       ctx.fill();
-      ctx.strokeStyle = tun.queue.length > 0 ? '#F59E0B' : '#64748B';
-      ctx.lineWidth = 2.5;
+
+      ctx.fillStyle = '#334155';
+      this.roundRect(ctx, x + pad, y + pad + 4, size, size, 10);
+      ctx.fill();
+
+      ctx.fillStyle = '#475569';
+      this.roundRect(ctx, x + pad, y + pad, size, size, 10);
+      ctx.fill();
+      ctx.strokeStyle = tun.queue.length > 0 ? '#FACC15' : '#1E293B';
+      ctx.lineWidth = 2.4;
       ctx.stroke();
 
-      // Directional portal lip
+      // Inner dark garage opening
+      ctx.fillStyle = '#0F172A';
+      this.roundRect(ctx, x + pad + 5, y + pad + 5, size - 10, size - 10, 6);
+      ctx.fill();
+
+      // Directional exit arrow
       ctx.save();
       ctx.translate(cx, cy);
       ctx.rotate(dirToAngle(tun.dir));
-      ctx.fillStyle = '#F59E0B';
+      ctx.fillStyle = '#FACC15';
       ctx.beginPath();
       ctx.moveTo(size * 0.36, 0);
       ctx.lineTo(size * 0.14, -7);
@@ -1781,21 +1893,23 @@ export class BusJamRenderer {
       ctx.fill();
       ctx.restore();
 
-      // Queue counter badge inside tunnel
       if (tun.queue.length > 0) {
         const nextTheme = BUS_THEMES[tun.queue[0].color];
         ctx.fillStyle = nextTheme.fill;
         ctx.beginPath();
-        ctx.arc(cx - 4, cy, 10, 0, Math.PI * 2);
+        ctx.arc(cx - 4, cy, 11, 0, Math.PI * 2);
         ctx.fill();
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 2;
+        ctx.stroke();
         ctx.fillStyle = nextTheme.text;
-        ctx.font = '700 11px "JetBrains Mono", monospace';
+        ctx.font = '900 11px "JetBrains Mono", monospace';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(`${tun.queue.length}`, cx - 4, cy + 0.5);
       } else {
         ctx.fillStyle = '#94A3B8';
-        ctx.font = '700 10px "Noto Sans SC", sans-serif';
+        ctx.font = '800 10px "Noto Sans SC", sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText('空', cx - 3, cy);
@@ -1812,32 +1926,31 @@ export class BusJamRenderer {
       }
     }
 
-    // Draw all parked buses inside the depot grid
-    for (const bus of state.gridBuses) {
+    // Sort parked vehicles top-to-bottom (painter's algorithm) so lower 2.5D extruded roofs cleanly overlap upper ones!
+    const sortedBuses = [...state.gridBuses].sort((a, b) => a.row - b.row || a.col - b.col);
+
+    for (const bus of sortedBuses) {
       const center = this.getBusCenter(bus, lay);
       let ox = 0;
       let oy = 0;
       let scale = 1;
       let flashWhite = false;
 
-      // Apply blocked lunge/recoil effect
       const bump = this.bumpEffects.find((e) => e.busId === bus.id);
       if (bump) {
         const t = bump.timer / bump.duration;
-        const lunge = Math.sin(t * Math.PI) * 9;
+        const lunge = Math.sin(t * Math.PI) * 10;
         if (bump.dir === 'RIGHT') ox += lunge;
         if (bump.dir === 'LEFT') ox -= lunge;
         if (bump.dir === 'DOWN') oy += lunge;
         if (bump.dir === 'UP') oy -= lunge;
       }
 
-      // Flash blocking bus briefly when bumped
       const isBlocker = this.bumpEffects.some(
         (e) => e.blockerBusId === bus.id && e.timer < 0.12
       );
       if (isBlocker) flashWhite = true;
 
-      // Apply tunnel spawn emerge animation
       const sp = this.spawnAnims.find((s) => s.busId === bus.id);
       if (sp) {
         const t = Math.min(1, sp.timer / sp.duration);
@@ -1854,13 +1967,13 @@ export class BusJamRenderer {
       const isHinted = this.hintBusId === bus.id;
 
       const bw = bus.length * lay.cellSize - 10;
-      const bh = lay.cellSize - 12;
+      const bh = lay.cellSize - 10;
 
       ctx.save();
       ctx.translate(center.x + ox, center.y + oy);
       if (scale !== 1) ctx.scale(scale, scale);
 
-      this.drawStylizedBus(
+      this.drawToy3DVehicle(
         ctx,
         0,
         0,
@@ -1868,12 +1981,13 @@ export class BusJamRenderer {
         bh,
         dirToAngle(bus.dir),
         bus.color,
+        bus.length,
         bus.capacity,
         0,
         isHovered,
         isHinted,
         flashWhite,
-        bus.length === 4
+        false
       );
       ctx.restore();
     }
@@ -1893,10 +2007,10 @@ export class BusJamRenderer {
     let endY = start.y;
 
     if (canExit) {
-      if (bus.dir === 'RIGHT') endX = lay.brtRight;
-      if (bus.dir === 'LEFT') endX = lay.brtLeft;
-      if (bus.dir === 'DOWN') endY = lay.brtBottom;
-      if (bus.dir === 'UP') endY = lay.brtTop;
+      if (bus.dir === 'RIGHT') endX = lay.laneRight;
+      if (bus.dir === 'LEFT') endX = lay.laneLeft;
+      if (bus.dir === 'DOWN') endY = lay.laneBottom;
+      if (bus.dir === 'UP') endY = lay.laneTop;
     } else if (blockerCell) {
       const bx = lay.gridX + (blockerCell.col + 0.5) * lay.cellSize;
       const by = lay.gridY + (blockerCell.row + 0.5) * lay.cellSize;
@@ -1905,10 +2019,11 @@ export class BusJamRenderer {
     }
 
     ctx.save();
-    ctx.strokeStyle = canExit ? 'rgba(52, 211, 153, 0.75)' : 'rgba(248, 113, 113, 0.72)';
-    ctx.lineWidth = 4;
-    ctx.setLineDash([7, 6]);
-    ctx.lineDashOffset = -this.elapsed * 28;
+    ctx.strokeStyle = canExit ? 'rgba(34, 197, 94, 0.85)' : 'rgba(239, 68, 68, 0.82)';
+    ctx.lineWidth = 4.5;
+    ctx.lineCap = 'round';
+    ctx.setLineDash([8, 7]);
+    ctx.lineDashOffset = -this.elapsed * 32;
     ctx.beginPath();
     ctx.moveTo(start.x, start.y);
     ctx.lineTo(endX, endY);
@@ -1917,9 +2032,9 @@ export class BusJamRenderer {
     if (!canExit && blockerCell) {
       ctx.setLineDash([]);
       ctx.strokeStyle = '#EF4444';
-      ctx.lineWidth = 2.5;
+      ctx.lineWidth = 3;
       ctx.beginPath();
-      ctx.arc(endX, endY, 8, 0, Math.PI * 2);
+      ctx.arc(endX, endY, 9, 0, Math.PI * 2);
       ctx.stroke();
     }
     ctx.restore();
@@ -1927,9 +2042,9 @@ export class BusJamRenderer {
 
   private drawTransitBuses(ctx: CanvasRenderingContext2D, lay: BoardLayout): void {
     for (const tb of this.transitBuses) {
-      const bw = Math.min(82, tb.length * Math.min(lay.cellSize * 0.72, 34));
-      const bh = Math.min(30, lay.cellSize * 0.56);
-      this.drawStylizedBus(
+      const bw = Math.min(82, tb.length * Math.min(lay.cellSize * 0.66, 30));
+      const bh = Math.min(36, lay.cellSize * 0.58);
+      this.drawToy3DVehicle(
         ctx,
         tb.x,
         tb.y,
@@ -1937,168 +2052,300 @@ export class BusJamRenderer {
         bh,
         tb.angle,
         tb.color,
+        tb.length,
         tb.capacity,
         tb.boarded,
         false,
         false,
         false,
-        tb.length === 4
+        tb.kind === 'departing' // Departing full buses proudly show their seated passengers!
       );
     }
   }
 
-  private drawHoppingPassengers(ctx: CanvasRenderingContext2D): void {
-    for (const hp of this.hoppingPassengers) {
-      if (hp.progress < 0) continue;
-      const t = Math.min(1, hp.progress);
-      const x = lerp(hp.startX, hp.targetX, t);
-      const y = lerp(hp.startY, hp.targetY, t) - Math.sin(t * Math.PI) * 26;
-      const theme = BUS_THEMES[hp.color];
+  private drawRunningPassengers(ctx: CanvasRenderingContext2D, lay: BoardLayout): void {
+    const startX = lay.queueFrontX;
+    const startY = lay.queueY;
 
-      ctx.save();
-      ctx.fillStyle = theme.fill;
-      ctx.beginPath();
-      ctx.arc(x, y, 7, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-      ctx.restore();
+    for (const r of this.boardingSim.runners) {
+      const slot = lay.baySlots[r.bayIndex];
+      if (!slot) continue;
+      const t = Math.min(1, Math.max(0, r.progress));
+      const ease = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      const x = lerp(startX, slot.cx, ease);
+      const groundY = lerp(startY, slot.cy, ease);
+      const strideBounce = Math.abs(Math.sin(t * Math.PI * 3.5)) * 7;
+
+      this.drawToy3DPassenger(ctx, x, groundY, r.color, 1.0, -strideBounce);
     }
   }
 
-  private drawStylizedBus(
+  /**
+   * Renders a chunky, glossy 2.5D extruded toy vehicle matching Google Play's Car Jam / Bus Out:
+   * - True screen-space downward 3D chassis extrusion (height depth!) + soft drop shadow
+   * - Black rubber tires with silver rims
+   * - Glossy beveled candy-coated roof with bright specular highlight & thick dark toy outline
+   * - Prominent crisp white roof directional arrow (with dark outline) when parked/driving in lot
+   * - Open-top white passenger seats + seated 3D candy passenger heads when parked in boarding bay or departing!
+   */
+  private drawToy3DVehicle(
     ctx: CanvasRenderingContext2D,
     x: number,
     y: number,
-    width: number,
-    height: number,
+    lengthPx: number,
+    widthPx: number,
     angle: number,
     color: BusColor,
+    lengthCells: 2 | 3 | 4,
     capacity: number,
     boarded: number,
     isHovered: boolean,
     isHinted: boolean,
     flashWhite: boolean,
-    isArticulated: boolean
+    showOpenSeats: boolean
   ): void {
     const theme = BUS_THEMES[color];
-    const hw = width / 2;
-    const hh = height / 2;
+    const hw = lengthPx / 2;
+    const hh = widthPx / 2;
+    const extrudeY = lengthCells === 4 ? 10 : lengthCells === 3 ? 9 : 7.5;
+    const cornerR = lengthCells === 2 ? 10 : 8.5;
 
     ctx.save();
     ctx.translate(x, y);
-    ctx.rotate(angle);
 
-    // Hint golden aura pulse
-    if (isHinted) {
-      const pulse = 0.55 + Math.sin(this.elapsed * 7) * 0.45;
-      ctx.strokeStyle = `rgba(250, 204, 21, ${0.45 + pulse * 0.55})`;
-      ctx.lineWidth = 4;
-      this.roundRect(ctx, -hw - 5, -hh - 5, width + 10, height + 10, 12);
-      ctx.stroke();
-    } else if (isHovered) {
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
-      ctx.lineWidth = 2.5;
-      this.roundRect(ctx, -hw - 3, -hh - 3, width + 6, height + 6, 10);
-      ctx.stroke();
-    }
-
-    // Contact shadow
-    ctx.fillStyle = 'rgba(15, 23, 36, 0.34)';
-    this.roundRect(ctx, -hw + 2, -hh + 4, width, height, 8);
-    ctx.fill();
-
-    // Main bus chassis
-    ctx.fillStyle = flashWhite ? '#FFFFFF' : theme.fill;
-    this.roundRect(ctx, -hw, -hh, width, height, 8);
-    ctx.fill();
-
-    // Subtle dark trim border
-    ctx.strokeStyle = theme.dark;
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
-
-    // Articulated bus bellows joint in middle
-    if (isArticulated) {
-      ctx.fillStyle = '#1F2937';
-      ctx.fillRect(-5, -hh + 1, 10, height - 2);
-      ctx.strokeStyle = '#4B5563';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(-2, -hh + 2);
-      ctx.lineTo(-2, hh - 2);
-      ctx.moveTo(2, -hh + 2);
-      ctx.lineTo(2, hh - 2);
-      ctx.stroke();
-    }
-
-    // Raised roof panel
-    const roofPad = 4;
-    ctx.fillStyle = flashWhite ? '#FEE2E2' : theme.roof;
-    this.roundRect(ctx, -hw + 6, -hh + roofPad, width - 17, height - roofPad * 2, 5);
-    ctx.fill();
-
-    // Front panoramic windshield
-    ctx.fillStyle = '#1E293B';
-    this.roundRect(ctx, hw - 11, -hh + 3, 7, height - 6, 2.5);
-    ctx.fill();
-    // Windshield reflection gleam
-    ctx.fillStyle = 'rgba(226, 232, 240, 0.35)';
-    ctx.fillRect(hw - 9.5, -hh + 5, 2, height - 10);
-
-    // Warm headlights at front bumper
-    ctx.fillStyle = '#FEF08A';
-    ctx.fillRect(hw - 2, -hh + 3, 2.5, 4);
-    ctx.fillRect(hw - 2, hh - 7, 2.5, 4);
-
-    // Red taillights at rear
-    ctx.fillStyle = '#FCA5A5';
-    ctx.fillRect(-hw, -hh + 3.5, 2, 3.5);
-    ctx.fillRect(-hw, hh - 7, 2, 3.5);
-
-    // Side mirrors near front
-    ctx.fillStyle = theme.dark;
-    ctx.fillRect(hw - 7, -hh - 2.5, 3.5, 2.5);
-    ctx.fillRect(hw - 7, hh, 3.5, 2.5);
-
-    // Forward direction chevron on roof (clearly communicates travel direction)
-    ctx.fillStyle = theme.text;
-    ctx.globalAlpha = 0.92;
-    const arrowX = hw - 18;
-    ctx.beginPath();
-    ctx.moveTo(arrowX + 5, 0);
-    ctx.lineTo(arrowX - 2, -5.5);
-    ctx.lineTo(arrowX - 2, 5.5);
-    ctx.closePath();
-    ctx.fill();
-
-    // Distinct shape emblem + seat capacity badge on roof (accessible, upright text)
+    // 1. Soft angled drop shadow on concrete/asphalt (in screen space beneath chassis!)
     ctx.save();
-    ctx.translate(-5, 0);
-    ctx.rotate(-angle); // Keep symbol & capacity readable regardless of heading
-    const badgeR = Math.min(10.5, height * 0.34);
-    ctx.fillStyle = 'rgba(17, 24, 39, 0.42)';
-    ctx.beginPath();
-    ctx.arc(0, 0, badgeR, 0, Math.PI * 2);
+    ctx.translate(3, extrudeY + 3.5);
+    ctx.rotate(angle);
+    ctx.fillStyle = 'rgba(20, 32, 52, 0.28)';
+    this.roundRect(ctx, -hw - 1, -hh - 1, lengthPx + 2, widthPx + 2, cornerR + 1);
     ctx.fill();
+    ctx.restore();
 
-    if (boarded > 0) {
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = `700 ${Math.max(9, Math.round(badgeR * 0.95))}px "JetBrains Mono", monospace`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(`${boarded}/${capacity}`, 0, 0.5);
-    } else {
-      this.drawColorSymbol(ctx, 0, -3.2, 3.4, theme.symbol, '#FFFFFF');
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = '700 9px "JetBrains Mono", monospace';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(`${capacity}`, 0, 5.2);
+    // 2. Hint / Hover glowing ring
+    if (isHinted || isHovered) {
+      ctx.save();
+      ctx.translate(0, extrudeY * 0.45);
+      ctx.rotate(angle);
+      if (isHinted) {
+        const pulse = 0.5 + Math.sin(this.elapsed * 8) * 0.5;
+        ctx.strokeStyle = `rgba(250, 204, 21, ${0.55 + pulse * 0.45})`;
+        ctx.lineWidth = 5;
+        this.roundRect(ctx, -hw - 5, -hh - 5, lengthPx + 10, widthPx + 10, cornerR + 4);
+        ctx.stroke();
+      } else {
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+        ctx.lineWidth = 3;
+        this.roundRect(ctx, -hw - 3, -hh - 3, lengthPx + 6, widthPx + 6, cornerR + 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 3. Black rubber tires poking cleanly around chassis base
+    ctx.save();
+    ctx.translate(0, extrudeY * 0.62);
+    ctx.rotate(angle);
+    const wheelOffsets =
+      lengthCells === 4
+        ? [-hw * 0.62, 0, hw * 0.62]
+        : [-hw * 0.56, hw * 0.56];
+    ctx.fillStyle = '#1E293B';
+    for (const wx of wheelOffsets) {
+      this.roundRect(ctx, wx - 6, -hh - 2.5, 12, 4.5, 2);
+      ctx.fill();
+      this.roundRect(ctx, wx - 6, hh - 2, 12, 4.5, 2);
+      ctx.fill();
     }
     ctx.restore();
 
+    // 4. 3D Extruded Lower Side Flank (drawn at +extrudeY in screen space for genuine toy-3D thickness!)
+    ctx.save();
+    ctx.translate(0, extrudeY);
+    ctx.rotate(angle);
+    ctx.fillStyle = flashWhite ? '#E2E8F0' : theme.dark;
+    this.roundRect(ctx, -hw, -hh, lengthPx, widthPx, cornerR);
+    ctx.fill();
+    ctx.strokeStyle = '#162744';
+    ctx.lineWidth = 2.1;
+    ctx.stroke();
+    ctx.restore();
+
+    // Intermediate body wall layer for seamless 3D vertical edge
+    ctx.save();
+    ctx.translate(0, extrudeY * 0.45);
+    ctx.rotate(angle);
+    ctx.fillStyle = flashWhite ? '#F8FAFC' : theme.dark;
+    this.roundRect(ctx, -hw, -hh, lengthPx, widthPx, cornerR);
+    ctx.fill();
+    ctx.restore();
+
+    // 5. Main Glossy Toy Upper Chassis & Roof (elevated above the extruded flank!)
+    ctx.save();
+    ctx.rotate(angle);
+
+    const bodyGrad = ctx.createLinearGradient(-hw, -hh, hw, hh);
+    bodyGrad.addColorStop(0, flashWhite ? '#FFFFFF' : theme.roof);
+    bodyGrad.addColorStop(0.55, flashWhite ? '#FFFFFF' : theme.fill);
+    bodyGrad.addColorStop(1, flashWhite ? '#F1F5F9' : theme.fill);
+    ctx.fillStyle = bodyGrad;
+    this.roundRect(ctx, -hw, -hh, lengthPx, widthPx, cornerR);
+    ctx.fill();
+
+    // Thick crisp cartoon toy outline
+    ctx.strokeStyle = '#162744';
+    ctx.lineWidth = 2.1;
+    ctx.stroke();
+
+    // Side dark tinted window strips along top & bottom edges of chassis
+    const winSpan = lengthPx * (lengthCells === 2 ? 0.46 : 0.62);
+    const winStart = -hw + lengthPx * (lengthCells === 2 ? 0.22 : 0.14);
+    ctx.fillStyle = '#23324D';
+    this.roundRect(ctx, winStart, -hh + 1.5, winSpan, 3.5, 1.5);
+    ctx.fill();
+    this.roundRect(ctx, winStart, hh - 5, winSpan, 3.5, 1.5);
+    ctx.fill();
+
+    // Front panoramic windshield with glossy sky-blue reflection
+    const wsW = lengthCells === 2 ? 9 : 8.5;
+    const wsX = hw - (lengthCells === 2 ? 15 : 12.5);
+    const wsGrad = ctx.createLinearGradient(wsX, -hh + 4, wsX + wsW, hh - 4);
+    wsGrad.addColorStop(0, '#385785');
+    wsGrad.addColorStop(0.45, '#1E2D46');
+    wsGrad.addColorStop(1, '#2D4870');
+    ctx.fillStyle = wsGrad;
+    this.roundRect(ctx, wsX, -hh + 4.5, wsW, widthPx - 9, 3);
+    ctx.fill();
+
+    // Windshield specular gleam line
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.42)';
+    ctx.fillRect(wsX + 2, -hh + 6, 2.2, widthPx - 12);
+
+    // Warm glowing front headlights
+    ctx.fillStyle = '#FEF08A';
+    ctx.strokeStyle = '#162744';
+    ctx.lineWidth = 1;
+    this.roundRect(ctx, hw - 3.2, -hh + 4.5, 3.2, 5.5, 1.5);
+    ctx.fill();
+    ctx.stroke();
+    this.roundRect(ctx, hw - 3.2, hh - 10, 3.2, 5.5, 1.5);
+    ctx.fill();
+    ctx.stroke();
+
+    // Red rear taillights
+    ctx.fillStyle = '#FB7185';
+    ctx.fillRect(-hw + 0.5, -hh + 5, 2.4, 4.5);
+    ctx.fillRect(-hw + 0.5, hh - 9.5, 2.4, 4.5);
+
+    // Cute side mirrors
+    ctx.fillStyle = theme.roof;
+    ctx.strokeStyle = '#162744';
+    ctx.lineWidth = 1.2;
+    this.roundRect(ctx, wsX + 2, -hh - 3.5, 4, 3.5, 1.5);
+    ctx.fill();
+    ctx.stroke();
+    this.roundRect(ctx, wsX + 2, hh, 4, 3.5, 1.5);
+    ctx.fill();
+    ctx.stroke();
+
+    // Raised Glossy Roof Slab OR Open-Top Boarding Seats!
+    const roofX = -hw + 6.5;
+    const roofW = Math.max(18, wsX - roofX - 3);
+    const roofY = -hh + 5.5;
+    const roofH = widthPx - 11;
+
+    if (showOpenSeats) {
+      // Open-top boarding view (exact match to Screenshot 3's parked pink bus with white seats!)
+      ctx.fillStyle = theme.dark;
+      this.roundRect(ctx, roofX, roofY, roofW, roofH, 4.5);
+      ctx.fill();
+
+      const seatCols = Math.max(2, Math.ceil(capacity / 2));
+      const seatRows = 2;
+      const cellW = (roofW - 6) / seatCols;
+      const cellH = (roofH - 4) / seatRows;
+
+      let seatIdx = 0;
+      for (let c = seatCols - 1; c >= 0; c--) {
+        for (let r = 0; r < seatRows; r++) {
+          if (seatIdx >= capacity) break;
+          const sx = roofX + 3 + c * cellW + cellW / 2;
+          const sy = roofY + 2 + r * cellH + cellH / 2;
+
+          // Little crisp white seat cushion
+          ctx.fillStyle = '#F8FAFC';
+          this.roundRect(ctx, sx - cellW * 0.34, sy - cellH * 0.34, cellW * 0.68, cellH * 0.68, 2.2);
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(22, 39, 68, 0.35)';
+          ctx.lineWidth = 0.8;
+          ctx.stroke();
+
+          // If passenger already boarded into this seat, draw their glossy candy head sitting inside!
+          if (seatIdx < boarded) {
+            ctx.fillStyle = theme.roof;
+            ctx.beginPath();
+            ctx.arc(sx, sy, Math.min(cellW, cellH) * 0.42, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = '#162744';
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+            ctx.fillStyle = 'rgba(255,255,255,0.7)';
+            ctx.beginPath();
+            ctx.arc(sx - 1.2, sy - 1.2, 1.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          seatIdx++;
+        }
+      }
+    } else {
+      // Glossy beveled toy roof panel
+      ctx.fillStyle = flashWhite ? '#FFFFFF' : theme.roof;
+      this.roundRect(ctx, roofX, roofY, roofW, roofH, 5.5);
+      ctx.fill();
+
+      // Subtle glossy top specular shine bar
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.32)';
+      this.roundRect(ctx, roofX + 2.5, roofY + 2, roofW - 5, Math.max(3, roofH * 0.28), 3);
+      ctx.fill();
+
+      // Prominent crisp white directional arrow with thick dark outline (iconic Screenshot 3 feature!)
+      const arrowCx = roofX + roofW * 0.52;
+      const arrowScale = Math.min(1.1, Math.max(0.76, roofH / 26));
+      ctx.save();
+      ctx.translate(arrowCx, 0);
+      ctx.scale(arrowScale, arrowScale);
+      ctx.beginPath();
+      ctx.moveTo(11, 0);
+      ctx.lineTo(1, -8.5);
+      ctx.lineTo(1, -4);
+      ctx.lineTo(-10, -4);
+      ctx.lineTo(-10, 4);
+      ctx.lineTo(1, 4);
+      ctx.lineTo(1, 8.5);
+      ctx.closePath();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fill();
+      ctx.strokeStyle = '#162744';
+      ctx.lineWidth = 2.2;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+      ctx.restore();
+
+      // Colorblind mode geometric badge cleanly placed at rear of roof
+      if (this.colorblindMode) {
+        ctx.save();
+        ctx.translate(roofX + 9, 0);
+        ctx.rotate(-angle);
+        ctx.fillStyle = '#162744';
+        ctx.beginPath();
+        ctx.arc(0, 0, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+        this.drawColorSymbol(ctx, 0, 0, 3.6, theme.symbol, '#FFFFFF');
+        ctx.restore();
+      }
+    }
+
+    ctx.restore();
     ctx.restore();
   }
 
@@ -2129,7 +2376,6 @@ export class BusJamRenderer {
       ctx.lineTo(x - r * 1.1, y + r * 0.95);
       ctx.closePath();
     } else {
-      // 5-point star
       for (let i = 0; i < 10; i++) {
         const rad = i % 2 === 0 ? r * 1.2 : r * 0.52;
         const a = (i * Math.PI) / 5 - Math.PI / 2;
@@ -2142,50 +2388,6 @@ export class BusJamRenderer {
     }
     ctx.fill();
     ctx.restore();
-  }
-
-  private drawBoulevardTrees(ctx: CanvasRenderingContext2D, lay: BoardLayout): void {
-    for (const tree of this.trees) {
-      const tx = tree.rx * lay.width;
-      const ty = tree.ry * lay.height;
-
-      // Skip trees that would overlap the central road/terminal cluster
-      if (
-        tx > lay.civLeft - lay.roadWidth * 0.9 &&
-        tx < lay.civRight + lay.roadWidth * 0.9 &&
-        ty > lay.terminalY - 24 &&
-        ty < lay.civBottom + lay.roadWidth * 0.9
-      ) {
-        continue;
-      }
-
-      const swayX = Math.sin(this.elapsed * 1.4 + tree.phase) * 1.8;
-      const swayY = Math.cos(this.elapsed * 1.1 + tree.phase) * 1.2;
-
-      // Tree shadow
-      ctx.fillStyle = 'rgba(28, 35, 43, 0.14)';
-      ctx.beginPath();
-      ctx.arc(tx + 4, ty + 6, tree.radius, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Main foliage crown
-      ctx.fillStyle = tree.tone;
-      ctx.beginPath();
-      ctx.arc(tx + swayX, ty + swayY, tree.radius, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Sunlit crown highlight
-      ctx.fillStyle = 'rgba(236, 245, 224, 0.35)';
-      ctx.beginPath();
-      ctx.arc(
-        tx + swayX - tree.radius * 0.25,
-        ty + swayY - tree.radius * 0.25,
-        tree.radius * 0.48,
-        0,
-        Math.PI * 2
-      );
-      ctx.fill();
-    }
   }
 
   private drawParticles(ctx: CanvasRenderingContext2D): void {

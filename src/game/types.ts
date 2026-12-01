@@ -130,6 +130,8 @@ export interface SavedProgress {
   highestUnlockedLevel: number;
   levels: Record<number, LevelProgressRecord>;
   muted: boolean;
+  tutorialCompleted: boolean;
+  colorblindMode: boolean;
 }
 
 export interface ColorTheme {
@@ -147,13 +149,13 @@ export interface ColorTheme {
 export const BUS_THEMES: Record<BusColor, ColorTheme> = {
   red: {
     id: 'red',
-    label: '红线',
+    label: '粉线',
     routeCode: '1路',
     symbol: 'circle',
-    fill: '#DC2626',
-    roof: '#EF4444',
-    dark: '#991B1B',
-    light: '#FEE2E2',
+    fill: '#EC3A9F',
+    roof: '#FF70C8',
+    dark: '#A41767',
+    light: '#FCE7F3',
     text: '#FFFFFF',
   },
   blue: {
@@ -161,42 +163,42 @@ export const BUS_THEMES: Record<BusColor, ColorTheme> = {
     label: '蓝线',
     routeCode: '2路',
     symbol: 'triangle',
-    fill: '#2563EB',
-    roof: '#3B82F6',
-    dark: '#1E40AF',
+    fill: '#1E82FA',
+    roof: '#52A8FF',
+    dark: '#104DA8',
     light: '#DBEAFE',
     text: '#FFFFFF',
   },
   green: {
     id: 'green',
-    label: '绿线',
+    label: '黄线',
     routeCode: '3路',
     symbol: 'square',
-    fill: '#059669',
-    roof: '#10B981',
-    dark: '#065F46',
-    light: '#D1FAE5',
-    text: '#FFFFFF',
+    fill: '#F5BD16',
+    roof: '#FFE252',
+    dark: '#B67B05',
+    light: '#FEF9C3',
+    text: '#1E293B',
   },
   amber: {
     id: 'amber',
     label: '橙线',
     routeCode: '4路',
     symbol: 'diamond',
-    fill: '#D97706',
-    roof: '#F59E0B',
-    dark: '#92400E',
-    light: '#FEF3C7',
-    text: '#1C1917',
+    fill: '#F97316',
+    roof: '#FFA548',
+    dark: '#B84208',
+    light: '#FFEDD5',
+    text: '#FFFFFF',
   },
   violet: {
     id: 'violet',
     label: '紫线',
     routeCode: '5路',
     symbol: 'star',
-    fill: '#7C3AED',
-    roof: '#8B5CF6',
-    dark: '#5B21B6',
+    fill: '#8B3DFF',
+    roof: '#B074FF',
+    dark: '#5719B8',
     light: '#EDE9FE',
     text: '#FFFFFF',
   },

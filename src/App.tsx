@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { GameHud } from './components/GameHud';
+import { ONBOARDING_STEPS, OnboardingOverlay } from './components/OnboardingOverlay';
 import { EndSnapshot, StatusModal } from './components/StatusModal';
 import { TitleScreen } from './components/TitleScreen';
 import { LEVELS } from './game/levels';
@@ -12,7 +13,7 @@ import {
   solveHint,
   unlockEmergencyBay,
 } from './game/logic';
-import { BusJamRenderer } from './game/renderer';
+import { BusJamRenderer, SpotlightRect } from './game/renderer';
 import { soundEngine } from './game/sound';
 import { loadProgress, recordLevelClear, saveProgress } from './game/storage';
 import { GamePhase, LevelConfig, PuzzleState, SavedProgress } from './game/types';
@@ -37,6 +38,9 @@ export default function App() {
   const [puzzleState, setPuzzleState] = useState<PuzzleState>(() =>
     createInitialState(initialAutostart ? LEVELS[0] : initialLevel)
   );
+  const [remainingVisiblePassengers, setRemainingVisiblePassengers] = useState<number>(
+    () => (initialAutostart ? LEVELS[0] : initialLevel).passengers.length
+  );
   const [undoStack, setUndoStack] = useState<PuzzleState[]>([]);
   const [showLevelModal, setShowLevelModal] = useState<boolean>(false);
   const [endSnapshot, setEndSnapshot] = useState<EndSnapshot | null>(null);
@@ -44,10 +48,18 @@ export default function App() {
   const [signalLabel, setSignalLabel] = useState<string>('南北放行');
   const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
 
+  // Interactive first-load spotlight onboarding state
+  const [tutorialStep, setTutorialStep] = useState<number | null>(
+    initialAutostart && !initialProgress.tutorialCompleted ? 0 : null
+  );
+  const [tutorialWaitingWatch, setTutorialWaitingWatch] = useState<boolean>(false);
+  const [spotlightRect, setSpotlightRect] = useState<SpotlightRect | null>(null);
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<BusJamRenderer | null>(null);
   const bannerTimerRef = useRef<number | null>(null);
   const endBeatTimerRef = useRef<number | null>(null);
+  const pendingEndRef = useRef<EndSnapshot | null>(null);
 
   // Refs keeping latest state accessible to isolated canvas callback without remounting canvas
   const stateRef = useRef(puzzleState);
@@ -60,13 +72,21 @@ export default function App() {
   progressRef.current = progress;
   const undoStackRef = useRef(undoStack);
   undoStackRef.current = undoStack;
+  const tutorialStepRef = useRef(tutorialStep);
+  tutorialStepRef.current = tutorialStep;
+  const tutorialWaitingWatchRef = useRef(tutorialWaitingWatch);
+  tutorialWaitingWatchRef.current = tutorialWaitingWatch;
 
   const currentLevel = LEVELS[levelIndex] ?? LEVELS[0];
 
-  // Sync mute state to audio engine
+  // Sync mute & colorblind mode to audio/render engines
   useEffect(() => {
     soundEngine.setMuted(progress.muted);
   }, [progress.muted]);
+
+  useEffect(() => {
+    rendererRef.current?.setColorblindMode(progress.colorblindMode);
+  }, [progress.colorblindMode]);
 
   // Mirror game state machine to document.body.dataset.state
   useEffect(() => {
@@ -84,14 +104,56 @@ export default function App() {
   }, []);
 
   const clearPendingEndBeat = useCallback(() => {
+    pendingEndRef.current = null;
     if (endBeatTimerRef.current !== null) {
       window.clearTimeout(endBeatTimerRef.current);
       endBeatTimerRef.current = null;
     }
   }, []);
 
+  const refreshSpotlightRect = useCallback((stepIdx: number | null) => {
+    if (stepIdx === null) {
+      setSpotlightRect(null);
+      return;
+    }
+    const step = ONBOARDING_STEPS[stepIdx];
+    if (!step) {
+      setSpotlightRect(null);
+      return;
+    }
+    if (step.id === 'toolbar') {
+      const el = document.querySelector('[data-tutorial-target="toolbar"]');
+      if (el) {
+        const r = el.getBoundingClientRect();
+        setSpotlightRect({ x: r.left - 6, y: r.top - 6, w: r.width + 12, h: r.height + 12 });
+        return;
+      }
+    }
+    if (rendererRef.current) {
+      if (step.id === 'terminal') {
+        setSpotlightRect(rendererRef.current.getSpotlightRect('terminal'));
+      } else if (step.id === 'depot') {
+        setSpotlightRect(rendererRef.current.getSpotlightRect('depot'));
+      } else if (step.interactiveBusId) {
+        setSpotlightRect(rendererRef.current.getSpotlightRect({ busId: step.interactiveBusId }));
+      }
+    }
+  }, []);
+
+  const completeTutorial = useCallback(() => {
+    setTutorialStep(null);
+    setTutorialWaitingWatch(false);
+    setSpotlightRect(null);
+    setProgress((prev) => {
+      if (prev.tutorialCompleted) return prev;
+      const next = { ...prev, tutorialCompleted: true };
+      saveProgress(next);
+      return next;
+    });
+  }, []);
+
   const loadLevel = useCallback(
-    (idx: number, targetPhase: GamePhase = 'playing') => {
+    (idx: number, targetPhase: GamePhase = 'playing', startTutorial = false) => {
       clearPendingEndBeat();
       const clampedIdx = Math.max(0, Math.min(LEVELS.length - 1, idx));
       const lv = LEVELS[clampedIdx];
@@ -99,11 +161,20 @@ export default function App() {
 
       setLevelIndex(clampedIdx);
       setPuzzleState(fresh);
+      setRemainingVisiblePassengers(fresh.passengers.length);
       setUndoStack([]);
       setEndSnapshot(null);
       setShowLevelModal(false);
       setPhase(targetPhase);
       setFeedbackBanner(null);
+
+      if (startTutorial && lv.id === 1 && targetPhase === 'playing') {
+        setTutorialStep(0);
+        setTutorialWaitingWatch(false);
+      } else {
+        setTutorialStep(null);
+        setTutorialWaitingWatch(false);
+      }
 
       if (rendererRef.current) {
         rendererRef.current.setHintBusId(null);
@@ -146,36 +217,35 @@ export default function App() {
       const prevSnapshot = cloneState(current);
       const next = outcome.nextState;
 
-      // Audio cues scaled to event
+      // Audio cue on bus launch (boarding chimes & departure fanfare fire live from renderer when bus arrives!)
       soundEngine.playDispatch();
       if (outcome.spawnedFromTunnel && outcome.spawnedFromTunnel.length > 0) {
         window.setTimeout(() => soundEngine.playTunnelSpawn(), 140);
       }
-      if (outcome.boardedCount && outcome.boardedCount > 0) {
-        const count = Math.min(outcome.boardedCount, 6);
-        for (let i = 0; i < count; i++) {
-          window.setTimeout(() => soundEngine.playBoard(i), 220 + i * 75);
-        }
-      }
-      if (outcome.departedBusIds && outcome.departedBusIds.length > 0) {
-        window.setTimeout(() => soundEngine.playDepart(), 460);
-      }
 
-      // Clear active hint & trigger smooth visual animation
+      // Clear active hint & trigger real-time driving animation (boarding waits until bus arrives at bay!)
       rendererRef.current?.setHintBusId(null);
       rendererRef.current?.triggerBusDispatchAnimation(
         busBefore,
         outcome.assignedBay!,
-        prevSnapshot,
         next,
-        (outcome.spawnedFromTunnel ?? []).map((s) => s.bus),
-        outcome.departedBusIds ?? []
+        (outcome.spawnedFromTunnel ?? []).map((s) => s.bus)
       );
+
+      // If completing interactive tutorial Step 2 (clicking the highlighted bus),
+      // temporarily hide the dark mask so the player watches it pull in & board passengers!
+      const curTutStep = tutorialStepRef.current;
+      if (
+        curTutStep !== null &&
+        ONBOARDING_STEPS[curTutStep]?.interactiveBusId === busId
+      ) {
+        setTutorialWaitingWatch(true);
+      }
 
       setUndoStack((prev) => [...prev.slice(-29), prevSnapshot]);
       setPuzzleState(next);
 
-      // Handle victory or gridlock after a crisp visual beat
+      // Stage Victory / Gridlock snapshot; reveal ONLY once bus arrival & sequential passenger boarding settle!
       if (next.status === 'victory') {
         const stars = calculateStars(next.moves, lv.parMoves, next.extraBayUsed, next.shuffleUsed);
         const updatedProgress = recordLevelClear(
@@ -187,7 +257,8 @@ export default function App() {
         );
         setProgress(updatedProgress);
 
-        const snap: EndSnapshot = {
+        clearPendingEndBeat();
+        pendingEndRef.current = {
           outcome: 'victory',
           levelId: lv.id,
           levelName: lv.name,
@@ -199,15 +270,9 @@ export default function App() {
           canRescueWithBay: false,
           canUndo: false,
         };
-        clearPendingEndBeat();
-        endBeatTimerRef.current = window.setTimeout(() => {
-          soundEngine.playVictory();
-          setEndSnapshot(snap);
-          setPhase('gameover');
-          rendererRef.current?.setPhase('gameover');
-        }, 620);
       } else if (next.status === 'gridlock') {
-        const snap: EndSnapshot = {
+        clearPendingEndBeat();
+        pendingEndRef.current = {
           outcome: 'gridlock',
           levelId: lv.id,
           levelName: lv.name,
@@ -219,13 +284,6 @@ export default function App() {
           canRescueWithBay: !next.extraBayUsed && next.bayCount < next.maxBays,
           canUndo: true,
         };
-        clearPendingEndBeat();
-        endBeatTimerRef.current = window.setTimeout(() => {
-          soundEngine.playGridlock();
-          setEndSnapshot(snap);
-          setPhase('gameover');
-          rendererRef.current?.setPhase('gameover');
-        }, 560);
       }
     },
     [clearPendingEndBeat, showBanner]
@@ -233,6 +291,38 @@ export default function App() {
 
   const handleBusClickRef = useRef(handleBusClick);
   handleBusClickRef.current = handleBusClick;
+  const refreshSpotlightRef = useRef(refreshSpotlightRect);
+  refreshSpotlightRef.current = refreshSpotlightRect;
+
+  const handleAllSettled = useCallback(() => {
+    // Advance interactive onboarding after the player watches the first bus board & depart
+    if (tutorialWaitingWatchRef.current && tutorialStepRef.current !== null) {
+      setTutorialWaitingWatch(false);
+      setTutorialStep((prev) => (prev !== null ? prev + 1 : null));
+    }
+
+    // Show staged Victory or Gridlock modal after a crisp beat once all passengers physically boarded
+    const pending = pendingEndRef.current;
+    if (pending) {
+      pendingEndRef.current = null;
+      const delay = pending.outcome === 'victory' ? 320 : 380;
+      endBeatTimerRef.current = window.setTimeout(() => {
+        if (pending.outcome === 'victory') {
+          soundEngine.playVictory();
+        } else {
+          soundEngine.playGridlock();
+        }
+        setEndSnapshot(pending);
+        setPhase('gameover');
+        rendererRef.current?.setPhase('gameover');
+      }, delay);
+    }
+  }, []);
+
+  const handleAllSettledRef = useRef(handleAllSettled);
+  handleAllSettledRef.current = handleAllSettled;
+
+  const handleUnlockBayRef = useRef<() => void>(() => {});
 
   // Mount isolated 60fps canvas renderer ONCE
   useEffect(() => {
@@ -240,9 +330,24 @@ export default function App() {
     if (!canvas) return;
     const renderer = new BusJamRenderer(canvas, {
       onBusClick: (id) => handleBusClickRef.current(id),
+      onUnlockBayClick: () => handleUnlockBayRef.current(),
       onSignalLabelChange: (label) => setSignalLabel(label),
+      onPassengerBoarded: (boardedNow, remainingVisible) => {
+        soundEngine.playBoard(Math.max(0, boardedNow - 1));
+        setRemainingVisiblePassengers(remainingVisible);
+      },
+      onBusDeparted: () => {
+        soundEngine.playDepart();
+      },
+      onAllSettled: () => handleAllSettledRef.current(),
+      onLayoutChange: () => {
+        if (tutorialStepRef.current !== null) {
+          refreshSpotlightRef.current(tutorialStepRef.current);
+        }
+      },
     });
     rendererRef.current = renderer;
+    renderer.setColorblindMode(progressRef.current.colorblindMode);
     renderer.setTrafficDensity(levelRef.current.trafficDensity);
     renderer.setPhase(phaseRef.current);
     renderer.syncPuzzleState(stateRef.current, true);
@@ -254,10 +359,21 @@ export default function App() {
     };
   }, []);
 
+  // Recompute spotlight rect whenever tutorial step or playing phase changes
+  useEffect(() => {
+    if (phase === 'playing' && tutorialStep !== null && !tutorialWaitingWatch) {
+      const raf = requestAnimationFrame(() => refreshSpotlightRect(tutorialStep));
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [phase, tutorialStep, tutorialWaitingWatch, refreshSpotlightRect]);
+
   const handleStartFromTitle = useCallback(() => {
     soundEngine.playClick();
-    const targetIdx = LEVELS.findIndex((l) => l.id === currentLevel.id);
-    loadLevel(targetIdx >= 0 ? targetIdx : 0, 'playing');
+    const shouldShowGuide = !progressRef.current.tutorialCompleted;
+    const targetIdx = shouldShowGuide
+      ? 0
+      : LEVELS.findIndex((l) => l.id === currentLevel.id);
+    loadLevel(targetIdx >= 0 ? targetIdx : 0, 'playing', shouldShowGuide);
   }, [currentLevel.id, loadLevel]);
 
   const handleUndo = useCallback(() => {
@@ -268,6 +384,7 @@ export default function App() {
     const prev = stack[stack.length - 1];
     setUndoStack(stack.slice(0, -1));
     setPuzzleState(prev);
+    setRemainingVisiblePassengers(prev.passengers.length);
     setEndSnapshot(null);
     setPhase('playing');
     rendererRef.current?.setHintBusId(null);
@@ -303,6 +420,8 @@ export default function App() {
     showBanner('已开放 1 个 VIP 临时应急泊位', 2000);
   }, [clearPendingEndBeat, showBanner]);
 
+  handleUnlockBayRef.current = handleUnlockBay;
+
   const handleReorderQueue = useCallback(() => {
     if (phaseRef.current !== 'playing') return;
     const current = stateRef.current;
@@ -315,6 +434,7 @@ export default function App() {
     soundEngine.playDepart();
     setUndoStack((prev) => [...prev.slice(-29), cloneState(current)]);
     setPuzzleState(res.nextState);
+    setRemainingVisiblePassengers(res.nextState.passengers.length);
     rendererRef.current?.syncPuzzleState(res.nextState, true);
     showBanner('已将匹配乘客调至队首并完成接驳', 2000);
 
@@ -373,6 +493,16 @@ export default function App() {
       const next = { ...prev, muted: !prev.muted };
       saveProgress(next);
       soundEngine.setMuted(next.muted);
+      return next;
+    });
+  }, []);
+
+  const handleToggleColorblind = useCallback(() => {
+    soundEngine.playClick();
+    setProgress((prev) => {
+      const next = { ...prev, colorblindMode: !prev.colorblindMode };
+      saveProgress(next);
+      rendererRef.current?.setColorblindMode(next.colorblindMode);
       return next;
     });
   }, []);
@@ -457,20 +587,37 @@ export default function App() {
     showLevelModal,
   ]);
 
+  const handleReplayTutorial = useCallback(() => {
+    soundEngine.playClick();
+    loadLevel(0, 'playing', true);
+  }, [loadLevel]);
+
+  const handleTutorialNext = useCallback(() => {
+    soundEngine.playClick();
+    setTutorialStep((prev) => {
+      if (prev === null) return null;
+      if (prev + 1 >= ONBOARDING_STEPS.length) {
+        completeTutorial();
+        return null;
+      }
+      return prev + 1;
+    });
+  }, [completeTutorial]);
+
   const completedCount = Object.values(progress.levels).filter((r) => r.completed).length;
 
   return (
     <main
-      className="relative w-screen h-screen overflow-hidden bg-[#DCE4DA]"
+      className="relative w-screen h-screen overflow-hidden bg-[#C4CBD6]"
       data-level={currentLevel.id}
       data-moves={puzzleState.moves}
-      data-remaining-passengers={puzzleState.passengers.length}
+      data-remaining-passengers={remainingVisiblePassengers}
     >
-      {/* Isolated Full-Viewport 60fps Live Traffic & Depot Canvas */}
+      {/* Isolated Full-Viewport 60fps Toy-3D Parking Jam Canvas */}
       <canvas
         ref={canvasRef}
         data-testid="game-canvas"
-        aria-label="公交堵塞实时交通调度棋盘"
+        aria-label="汽车堵塞实时交通调度棋盘"
         className="block w-full h-full touch-none"
       />
 
@@ -493,37 +640,47 @@ export default function App() {
         <GameHud
           level={currentLevel}
           state={puzzleState}
+          remainingVisiblePassengers={remainingVisiblePassengers}
           undoCount={undoStack.length}
-          muted={progress.muted}
           speedMultiplier={speedMultiplier}
-          signalLabel={signalLabel}
           feedbackBanner={feedbackBanner}
           onUndo={handleUndo}
           onHint={handleHint}
           onUnlockBay={handleUnlockBay}
           onReorderQueue={handleReorderQueue}
-          onToggleSignal={handleToggleSignal}
           onToggleSpeed={handleToggleSpeed}
           onOpenLevels={() => {
             soundEngine.playClick();
             setShowLevelModal(true);
           }}
-          onToggleMute={handleToggleMute}
-          onRestart={() => {
-            soundEngine.playClick();
-            loadLevel(levelIndex, 'playing');
-          }}
           onPause={handlePauseToggle}
         />
       )}
 
-      {/* Single Focused Modal Surface (Level Select / Pause / Victory / Gridlock) */}
+      {/* Interactive First-Load Spotlight Onboarding Overlay */}
+      {phase === 'playing' && !showLevelModal && tutorialStep !== null && (
+        <OnboardingOverlay
+          stepIndex={tutorialStep}
+          waitingForWatch={tutorialWaitingWatch}
+          spotlightRect={spotlightRect}
+          onNext={handleTutorialNext}
+          onSkip={() => {
+            soundEngine.playClick();
+            completeTutorial();
+          }}
+          onDemoDispatchBus={(busId) => handleBusClick(busId)}
+        />
+      )}
+
+      {/* Single Focused Glossy Cartoon Modal Surface */}
       {showLevelModal ? (
         <StatusModal
           mode="levels"
           level={currentLevel}
           progress={progress}
           endSnapshot={endSnapshot}
+          speedMultiplier={speedMultiplier}
+          signalLabel={signalLabel}
           onResume={handlePauseToggle}
           onRestart={() => loadLevel(levelIndex, 'playing')}
           onNextLevel={() => loadLevel(levelIndex + 1, 'playing')}
@@ -539,6 +696,12 @@ export default function App() {
             soundEngine.playClick();
             setShowLevelModal(false);
           }}
+          onReplayTutorial={handleReplayTutorial}
+          onToggleMute={handleToggleMute}
+          onToggleColorblind={handleToggleColorblind}
+          onToggleSpeed={handleToggleSpeed}
+          onToggleSignal={handleToggleSignal}
+          onOpenLevelsFromPause={() => setShowLevelModal(true)}
         />
       ) : phase === 'paused' ? (
         <StatusModal
@@ -546,6 +709,8 @@ export default function App() {
           level={currentLevel}
           progress={progress}
           endSnapshot={null}
+          speedMultiplier={speedMultiplier}
+          signalLabel={signalLabel}
           onResume={handlePauseToggle}
           onRestart={() => {
             soundEngine.playClick();
@@ -560,6 +725,15 @@ export default function App() {
           }}
           onReturnTitle={handleReturnTitle}
           onCloseLevels={() => setShowLevelModal(false)}
+          onReplayTutorial={handleReplayTutorial}
+          onToggleMute={handleToggleMute}
+          onToggleColorblind={handleToggleColorblind}
+          onToggleSpeed={handleToggleSpeed}
+          onToggleSignal={handleToggleSignal}
+          onOpenLevelsFromPause={() => {
+            soundEngine.playClick();
+            setShowLevelModal(true);
+          }}
         />
       ) : phase === 'gameover' && endSnapshot ? (
         <StatusModal
@@ -567,6 +741,8 @@ export default function App() {
           level={currentLevel}
           progress={progress}
           endSnapshot={endSnapshot}
+          speedMultiplier={speedMultiplier}
+          signalLabel={signalLabel}
           onResume={handlePauseToggle}
           onRestart={() => {
             soundEngine.playClick();
@@ -584,6 +760,12 @@ export default function App() {
           }}
           onReturnTitle={handleReturnTitle}
           onCloseLevels={() => setShowLevelModal(false)}
+          onReplayTutorial={handleReplayTutorial}
+          onToggleMute={handleToggleMute}
+          onToggleColorblind={handleToggleColorblind}
+          onToggleSpeed={handleToggleSpeed}
+          onToggleSignal={handleToggleSignal}
+          onOpenLevelsFromPause={() => setShowLevelModal(true)}
         />
       ) : null}
     </main>

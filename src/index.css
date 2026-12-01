@@ -17,6 +17,7 @@
     overflow: hidden;
     font-family: var(--font-body);
     -webkit-font-smoothing: antialiased;
+    user-select: none;
   }
 }
 
@@ -29,9 +30,132 @@
   font-variant-numeric: tabular-nums;
 }
 
-.hud-text-stroke {
+.cartoon-stroke {
   paint-order: stroke fill;
-  -webkit-text-stroke: 3px rgba(24, 30, 38, 0.85);
+  -webkit-text-stroke: 4px #162a4b;
+  text-shadow: 0 3px 0 #162a4b;
+}
+
+.cartoon-stroke-sm {
+  paint-order: stroke fill;
+  -webkit-text-stroke: 2.8px #162a4b;
+  text-shadow: 0 2px 0 #162a4b;
+}
+
+.cartoon-stroke-green {
+  paint-order: stroke fill;
+  -webkit-text-stroke: 3.5px #145b09;
+  text-shadow: 0 2.5px 0 #145b09;
+}
+
+.cartoon-stroke-gold {
+  paint-order: stroke fill;
+  -webkit-text-stroke: 4px #7c2d08;
+  text-shadow: 0 3px 0 #7c2d08;
+}
+
+.glossy-panel-blue {
+  background: linear-gradient(180deg, #74b7ff 0%, #539bf8 55%, #4289ec 100%);
+  border: 3px solid #153466;
+  box-shadow:
+    inset 0 3px 0 rgba(255, 255, 255, 0.52),
+    inset 0 -4px 0 rgba(16, 56, 122, 0.34),
+    0 18px 42px rgba(10, 22, 46, 0.48);
+}
+
+.glossy-btn-green {
+  background: linear-gradient(180deg, #70ec1c 0%, #44c80a 56%, #2ea604 100%);
+  border: 3px solid #154e08;
+  box-shadow:
+    inset 0 3px 0 rgba(255, 255, 255, 0.55),
+    0 5px 0 #154e08;
+}
+
+.glossy-btn-green:hover {
+  filter: brightness(1.05);
+}
+
+.glossy-btn-green:active {
+  transform: translateY(3px);
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.4),
+    0 2px 0 #154e08;
+}
+
+.glossy-btn-blue {
+  background: linear-gradient(180deg, #52b0ff 0%, #2484f5 58%, #1567d4 100%);
+  border: 2.5px solid #123163;
+  box-shadow:
+    inset 0 2.5px 0 rgba(255, 255, 255, 0.55),
+    0 4px 0 #123163;
+}
+
+.glossy-btn-blue:hover {
+  filter: brightness(1.06);
+}
+
+.glossy-btn-blue:active {
+  transform: translateY(2px);
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.4),
+    0 2px 0 #123163;
+}
+
+.glossy-btn-yellow {
+  background: linear-gradient(180deg, #ffe047 0%, #fabb13 58%, #e49704 100%);
+  border: 2.5px solid #6b3b03;
+  box-shadow:
+    inset 0 2.5px 0 rgba(255, 255, 255, 0.6),
+    0 4px 0 #6b3b03;
+}
+
+.glossy-btn-yellow:hover {
+  filter: brightness(1.05);
+}
+
+.glossy-btn-yellow:active {
+  transform: translateY(2px);
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.4),
+    0 2px 0 #6b3b03;
+}
+
+.glossy-btn-red {
+  background: linear-gradient(180deg, #ff7066 0%, #ef4339 58%, #c9261d 100%);
+  border: 2.5px solid #691410;
+  box-shadow:
+    inset 0 2.5px 0 rgba(255, 255, 255, 0.5),
+    0 4px 0 #691410;
+}
+
+.glossy-btn-red:hover {
+  filter: brightness(1.05);
+}
+
+.glossy-btn-red:active {
+  transform: translateY(2px);
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.35),
+    0 2px 0 #691410;
+}
+
+.glossy-btn-purple {
+  background: linear-gradient(180deg, #b85cff 0%, #8631ec 58%, #6319c5 100%);
+  border: 3px solid #350d6b;
+  box-shadow:
+    inset 0 3px 0 rgba(255, 255, 255, 0.5),
+    0 5px 0 #350d6b;
+}
+
+.glossy-btn-purple:hover {
+  filter: brightness(1.06);
+}
+
+.glossy-btn-purple:active {
+  transform: translateY(3px);
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.35),
+    0 2px 0 #350d6b;
 }
 
 @media (prefers-reduced-motion: reduce) {

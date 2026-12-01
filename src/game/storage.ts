@@ -6,6 +6,8 @@ const DEFAULT_PROGRESS: SavedProgress = {
   highestUnlockedLevel: 1,
   levels: {},
   muted: false,
+  tutorialCompleted: false,
+  colorblindMode: false,
 };
 
 export function loadProgress(): SavedProgress {
@@ -21,6 +23,8 @@ export function loadProgress(): SavedProgress {
           : 1,
       levels: parsed.levels && typeof parsed.levels === 'object' ? parsed.levels : {},
       muted: Boolean(parsed.muted),
+      tutorialCompleted: Boolean(parsed.tutorialCompleted),
+      colorblindMode: Boolean(parsed.colorblindMode),
     };
   } catch {
     return { ...DEFAULT_PROGRESS, levels: {} };

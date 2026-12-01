@@ -4,44 +4,39 @@ import { LevelConfig, PuzzleState } from '../game/types';
 interface GameHudProps {
   level: LevelConfig;
   state: PuzzleState;
+  remainingVisiblePassengers: number;
   undoCount: number;
-  muted: boolean;
   speedMultiplier: 1 | 2;
-  signalLabel: string;
   feedbackBanner: string | null;
   onUndo: () => void;
   onHint: () => void;
   onUnlockBay: () => void;
   onReorderQueue: () => void;
-  onToggleSignal: () => void;
   onToggleSpeed: () => void;
   onOpenLevels: () => void;
-  onToggleMute: () => void;
-  onRestart: () => void;
   onPause: () => void;
 }
 
 export const GameHud: React.FC<GameHudProps> = ({
   level,
   state,
+  remainingVisiblePassengers,
   undoCount,
-  muted,
   speedMultiplier,
-  signalLabel,
   feedbackBanner,
   onUndo,
   onHint,
   onUnlockBay,
   onReorderQueue,
-  onToggleSignal,
   onToggleSpeed,
   onOpenLevels,
-  onToggleMute,
-  onRestart,
   onPause,
 }) => {
-  const remainingPax = state.passengers.length;
-  const openBays = state.bays.filter((b) => b === null).length;
+  const boardedVisible = Math.max(0, state.totalPassengers - remainingVisiblePassengers);
+  const progressPct =
+    state.totalPassengers > 0
+      ? Math.min(100, Math.round((boardedVisible / state.totalPassengers) * 100))
+      : 100;
 
   const handleUtilityClick = (
     e: React.MouseEvent<HTMLButtonElement>,
@@ -51,259 +46,281 @@ export const GameHud: React.FC<GameHudProps> = ({
     action();
   };
 
+  const canUnlockBay = !state.extraBayUsed && state.bayCount < state.maxBays;
+  const canReorder = !state.shuffleUsed;
+
   return (
-    <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between p-2.5 sm:p-4">
-      {/* Top Perimeter Transit Signboard Cluster */}
-      <div className="flex items-start justify-between gap-2">
-        {/* Left: Level Identity & Core Metrics */}
-        <div className="pointer-events-auto flex flex-wrap items-center gap-x-4 gap-y-1 bg-[#FAF9F5]/95 border-2 border-[#1C232B] rounded-xl px-3.5 py-2 shadow-[0_6px_18px_rgba(28,35,43,0.14)]">
-          <div className="flex items-baseline gap-2">
-            <span className="font-mono-num text-xs font-bold text-[#D97706] whitespace-nowrap">
-              L{String(level.id).padStart(2, '0')}
-            </span>
-            <h1 className="font-display text-sm sm:text-base font-extrabold text-[#1C232B] whitespace-nowrap">
-              {level.name}
-            </h1>
-            <span className="hidden md:inline text-xs text-[#64748B] whitespace-nowrap">
-              · {level.difficulty}
-            </span>
-          </div>
+    <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between px-3 pt-2.5 pb-3 sm:px-5 sm:pt-3.5 sm:pb-4">
+      {/* Top Cartoon Mobile HUD Row (Settings Gear | Level X | 0% Star Pill) */}
+      <div className="flex items-center justify-between gap-2">
+        {/* Top-Left: Glossy Blue Gear Settings + Levels Button */}
+        <div className="pointer-events-auto flex items-center gap-2">
+          <button
+            type="button"
+            tabIndex={-1}
+            onClick={(e) => handleUtilityClick(e, onPause)}
+            aria-label="打开设置与暂停菜单"
+            title="暂停与设置 (Esc / P)"
+            className="w-11 h-11 sm:w-12 sm:h-12 rounded-2xl glossy-btn-blue text-white flex items-center justify-center cursor-pointer transition-transform duration-100 shrink-0"
+          >
+            <svg viewBox="0 0 24 24" className="w-6 h-6 drop-shadow-[0_1.5px_0_rgba(16,45,98,0.8)]" fill="currentColor">
+              <path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.61-.22l-2.39.96a7.1 7.1 0 0 0-1.63-.94l-.36-2.54a.49.49 0 0 0-.49-.42h-3.84a.49.49 0 0 0-.49.42l-.36 2.54c-.59.24-1.13.56-1.63.94l-2.39-.96a.5.5 0 0 0-.61.22L2.71 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32a.5.5 0 0 0 .61.22l2.39-.96c.5.38 1.04.7 1.63.94l.36 2.54a.49.49 0 0 0 .49.42h3.84a.49.49 0 0 0 .49-.42l.36-2.54c.59-.24 1.13-.56 1.63-.94l2.39.96a.5.5 0 0 0 .61-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z" />
+            </svg>
+          </button>
 
-          <div className="h-4 w-px bg-[#1C232B]/15 hidden sm:block" aria-hidden="true" />
-
-          <div className="flex items-center gap-3.5 text-xs sm:text-sm">
-            <div className="flex items-baseline gap-1.5 whitespace-nowrap">
-              <span className="text-[11px] font-semibold text-[#64748B]">候车</span>
-              <span
-                className="font-mono-num text-base sm:text-lg font-bold text-[#1C232B]"
-                data-testid="remaining-passengers"
-              >
-                {remainingPax}
-              </span>
-              <span className="font-mono-num text-[11px] text-[#64748B]">
-                /{state.totalPassengers}
-              </span>
-            </div>
-
-            <div className="flex items-baseline gap-1.5 whitespace-nowrap">
-              <span className="text-[11px] font-semibold text-[#64748B]">调度</span>
-              <span
-                className="font-mono-num text-base sm:text-lg font-bold text-[#1C232B]"
-                data-testid="move-count"
-              >
-                {state.moves}
-              </span>
-            </div>
-
-            <div className="hidden sm:flex items-baseline gap-1.5 whitespace-nowrap">
-              <span className="text-[11px] font-semibold text-[#64748B]">空泊位</span>
-              <span
-                className={`font-mono-num text-base font-bold ${
-                  openBays <= 1 && remainingPax > 0 ? 'text-[#DC2626]' : 'text-[#059669]'
-                }`}
-              >
-                {openBays}/{state.bayCount}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* Right: Compact Square Utility Controls */}
-        <div className="pointer-events-auto flex items-center gap-1.5">
           <button
             type="button"
             tabIndex={-1}
             onClick={(e) => handleUtilityClick(e, onOpenLevels)}
             aria-label="打开关卡列表"
-            title="关卡列表"
-            className="h-10 px-3 rounded-xl bg-[#FAF9F5]/95 hover:bg-[#ECE9DF] border-2 border-[#1C232B] text-[#1C232B] text-xs font-bold flex items-center gap-1.5 shadow-[0_4px_12px_rgba(28,35,43,0.12)] cursor-pointer transition-transform duration-150 active:scale-95 whitespace-nowrap shrink-0"
-          >
-            <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.2">
-              <rect x="3" y="4" width="7" height="6" rx="1.5" />
-              <rect x="14" y="4" width="7" height="6" rx="1.5" />
-              <rect x="3" y="14" width="7" height="6" rx="1.5" />
-              <rect x="14" y="14" width="7" height="6" rx="1.5" />
-            </svg>
-            <span className="hidden sm:inline">关卡</span>
-          </button>
-
-          <button
-            type="button"
-            tabIndex={-1}
-            onClick={(e) => handleUtilityClick(e, onToggleMute)}
-            aria-label={muted ? '取消静音' : '静音'}
-            title={muted ? '取消静音 (M)' : '静音 (M)'}
-            className="w-10 h-10 rounded-xl bg-[#FAF9F5]/95 hover:bg-[#ECE9DF] border-2 border-[#1C232B] text-[#1C232B] flex items-center justify-center shadow-[0_4px_12px_rgba(28,35,43,0.12)] cursor-pointer transition-transform duration-150 active:scale-95 shrink-0"
-          >
-            {muted ? (
-              <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.2">
-                <path d="M11 5L6 9H2v6h4l5 4V5z" />
-                <line x1="22" y1="9" x2="16" y2="15" />
-                <line x1="16" y1="9" x2="22" y2="15" />
-              </svg>
-            ) : (
-              <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.2">
-                <path d="M11 5L6 9H2v6h4l5 4V5z" />
-                <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-                <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
-              </svg>
-            )}
-          </button>
-
-          <button
-            type="button"
-            tabIndex={-1}
-            onClick={(e) => handleUtilityClick(e, onRestart)}
-            aria-label="重新开始本关"
-            title="重玩本关 (R)"
-            className="w-10 h-10 rounded-xl bg-[#FAF9F5]/95 hover:bg-[#ECE9DF] border-2 border-[#1C232B] text-[#1C232B] flex items-center justify-center shadow-[0_4px_12px_rgba(28,35,43,0.12)] cursor-pointer transition-transform duration-150 active:scale-95 shrink-0"
-          >
-            <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.2">
-              <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
-              <path d="M3 3v5h5" />
-            </svg>
-          </button>
-
-          <button
-            type="button"
-            tabIndex={-1}
-            onClick={(e) => handleUtilityClick(e, onPause)}
-            aria-label="暂停游戏"
-            title="暂停 (Esc / P)"
-            className="w-10 h-10 rounded-xl bg-[#1C232B] hover:bg-[#2F3A47] border-2 border-[#1C232B] text-[#FAF9F5] flex items-center justify-center shadow-[0_4px_12px_rgba(28,35,43,0.16)] cursor-pointer transition-transform duration-150 active:scale-95 shrink-0"
+            title="选择关卡"
+            className="h-11 sm:h-12 px-3 rounded-2xl glossy-btn-blue text-white font-extrabold text-xs sm:text-sm flex items-center gap-1.5 cursor-pointer transition-transform duration-100 whitespace-nowrap shrink-0"
           >
             <svg viewBox="0 0 24 24" className="w-4 h-4" fill="currentColor">
-              <rect x="6" y="5" width="4" height="14" rx="1" />
-              <rect x="14" y="5" width="4" height="14" rx="1" />
+              <rect x="3" y="3" width="7" height="7" rx="1.8" />
+              <rect x="14" y="3" width="7" height="7" rx="1.8" />
+              <rect x="3" y="14" width="7" height="7" rx="1.8" />
+              <rect x="14" y="14" width="7" height="7" rx="1.8" />
             </svg>
+            <span className="hidden sm:inline cartoon-stroke-sm">关卡</span>
           </button>
+        </div>
+
+        {/* Top-Center: Bold Cartoon-Stroked Level Title */}
+        <div className="flex flex-col items-center pointer-events-none select-none">
+          <h1 className="font-display text-2xl sm:text-3xl font-black text-white cartoon-stroke tracking-wider leading-none">
+            关卡 {level.id}
+          </h1>
+          <span className="sr-only" data-testid="remaining-passengers">
+            {remainingVisiblePassengers}
+          </span>
+          <span className="sr-only" data-testid="move-count">
+            {state.moves}
+          </span>
+        </div>
+
+        {/* Top-Right: Dark Progress Pill + Oversized Glossy Golden Star (matching Screenshot 3!) */}
+        <div className="pointer-events-auto flex items-center">
+          <div className="relative flex items-center bg-[#18263D]/90 border-2 border-[#0E1A2D] rounded-xl pl-3.5 pr-7 py-1.5 shadow-[0_3px_0_rgba(14,26,45,0.65)]">
+            <span className="font-mono-num text-sm sm:text-base font-black text-white tracking-tight">
+              {progressPct}%
+            </span>
+            {/* Oversized 3D Golden Star overlapping right edge */}
+            <svg
+              viewBox="0 0 36 36"
+              className="w-9 h-9 sm:w-10 sm:h-10 absolute -right-4 -top-2 drop-shadow-[0_3px_0_#7C2D08]"
+              aria-hidden="true"
+            >
+              <defs>
+                <linearGradient id="hud-gold-star" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="#FFF078" />
+                  <stop offset="55%" stopColor="#FACC15" />
+                  <stop offset="100%" stopColor="#EA8C00" />
+                </linearGradient>
+              </defs>
+              <path
+                d="M18 3.2l4.4 9 9.9 1.4-7.2 7 1.7 9.8-8.8-4.6-8.8 4.6 1.7-9.8-7.2-7 9.9-1.4z"
+                fill="url(#hud-gold-star)"
+                stroke="#7C2D08"
+                strokeWidth="2.4"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </div>
+          <div className="w-3" aria-hidden="true" />
         </div>
       </div>
 
-      {/* Transient Feedback Line (never blocks central grid) */}
+      {/* Transient Feedback Banner */}
       {feedbackBanner && (
-        <div className="mx-auto mt-auto mb-2 px-4 py-1.5 rounded-lg bg-[#1C232B]/92 text-[#FAF9F5] text-xs sm:text-sm font-medium shadow-md">
+        <div className="mx-auto mt-auto mb-2 px-4 py-1.5 rounded-xl bg-[#162744]/95 border-2 border-[#60A5FA] text-white text-xs sm:text-sm font-bold shadow-lg">
           {feedbackBanner}
         </div>
       )}
 
-      {/* Bottom Unified Dispatch Control Dock */}
+      {/* Bottom Glossy Blue 3D Booster Pedestals (matching Screenshot 3!) */}
       <div className="flex justify-center">
-        <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 bg-[#FAF9F5]/95 border-2 border-[#1C232B] rounded-2xl p-1.5 shadow-[0_10px_28px_rgba(28,35,43,0.18)] max-w-full overflow-x-auto">
-          {/* Undo */}
+        <div
+          data-tutorial-target="toolbar"
+          className="pointer-events-auto flex items-end justify-center gap-3 sm:gap-5 px-2 py-1"
+        >
+          {/* Pedestal 1: Undo [Z] */}
           <button
             type="button"
             tabIndex={-1}
             disabled={undoCount === 0}
             onClick={(e) => handleUtilityClick(e, onUndo)}
             aria-label="撤回上一步调度"
-            className={`min-h-[42px] px-3 sm:px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-1.5 transition-transform duration-150 whitespace-nowrap shrink-0 ${
-              undoCount === 0
-                ? 'bg-[#ECE9DF]/60 text-[#94A3B8] cursor-not-allowed'
-                : 'bg-[#ECE9DF] hover:bg-[#E2DEC9] active:scale-95 text-[#1C232B] cursor-pointer'
+            className={`group relative flex flex-col items-center transition-transform duration-100 ${
+              undoCount === 0 ? 'opacity-55 cursor-not-allowed' : 'cursor-pointer active:translate-y-1'
             }`}
           >
-            <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.2">
-              <path d="M9 14L4 9l5-5" />
-              <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
-            </svg>
-            <span>撤回</span>
-            <span className="font-mono-num text-[11px] opacity-70">[Z]</span>
+            <div className="relative w-14 h-11 sm:w-16 sm:h-12 flex items-center justify-center">
+              {/* 3D Blue Pedestal Disc */}
+              <div className="absolute bottom-0 inset-x-0 h-7 sm:h-8 rounded-full bg-gradient-to-b from-[#49A5FF] to-[#1D73E6] border-[2.5px] border-[#133163] shadow-[0_4px_0_#133163,inset_0_2px_0_rgba(255,255,255,0.55)]" />
+              {/* Floating Undo Icon */}
+              <svg
+                viewBox="0 0 32 32"
+                className="relative z-10 w-8 h-8 sm:w-9 sm:h-9 -mt-3 drop-shadow-[0_2px_0_#133163]"
+                fill="none"
+              >
+                <path
+                  d="M12 19L6 13l6-6"
+                  stroke="#FDE047"
+                  strokeWidth="4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                <path
+                  d="M7 13h12.5a6.5 6.5 0 0 1 0 13H15"
+                  stroke="#FDE047"
+                  strokeWidth="4"
+                  strokeLinecap="round"
+                />
+              </svg>
+              {undoCount > 0 && (
+                <span className="absolute -top-2 -right-1 z-20 min-w-[22px] h-[22px] px-1 rounded-lg bg-[#EC3A9F] border-2 border-[#162744] text-white font-mono-num text-[11px] font-black flex items-center justify-center shadow-sm">
+                  {undoCount}
+                </span>
+              )}
+            </div>
+            <span className="mt-1 text-xs sm:text-sm font-black text-white cartoon-stroke-sm whitespace-nowrap">
+              撤回
+            </span>
           </button>
 
-          {/* Solver Smart Hint */}
+          {/* Pedestal 2: Smart Solver Hint [H] */}
           <button
             type="button"
             tabIndex={-1}
             onClick={(e) => handleUtilityClick(e, onHint)}
             aria-label="智能求解提示"
-            className="min-h-[42px] px-3 sm:px-3.5 py-2 rounded-xl bg-[#FEF3C7] hover:bg-[#FDE68A] active:scale-95 text-[#92400E] border border-[#D97706]/30 text-xs sm:text-sm font-bold flex items-center gap-1.5 transition-transform duration-150 cursor-pointer whitespace-nowrap shrink-0"
+            className="group relative flex flex-col items-center cursor-pointer transition-transform duration-100 active:translate-y-1"
           >
-            <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.2">
-              <path d="M9 18h6" />
-              <path d="M10 22h4" />
-              <path d="M12 2a7 7 0 0 0-4 12.7c.7.6 1 1.3 1 2.3h6c0-1 .3-1.7 1-2.3A7 7 0 0 0 12 2z" />
-            </svg>
-            <span>提示</span>
-            <span className="font-mono-num text-[11px] opacity-75">[H]</span>
+            <div className="relative w-14 h-11 sm:w-16 sm:h-12 flex items-center justify-center">
+              <div className="absolute bottom-0 inset-x-0 h-7 sm:h-8 rounded-full bg-gradient-to-b from-[#49A5FF] to-[#1D73E6] border-[2.5px] border-[#133163] shadow-[0_4px_0_#133163,inset_0_2px_0_rgba(255,255,255,0.55)]" />
+              <svg
+                viewBox="0 0 36 36"
+                className="relative z-10 w-9 h-9 sm:w-10 sm:h-10 -mt-4 drop-shadow-[0_2.5px_0_#7C2D08]"
+                fill="none"
+              >
+                <path
+                  d="M18 5a9 9 0 0 0-5.4 16.2c1 .8 1.6 1.8 1.8 3.3h7.2c.2-1.5.8-2.5 1.8-3.3A9 9 0 0 0 18 5z"
+                  fill="#FDE047"
+                  stroke="#7C2D08"
+                  strokeWidth="2.4"
+                  strokeLinejoin="round"
+                />
+                <rect x="14" y="25.5" width="8" height="3" rx="1.5" fill="#CBD5E1" stroke="#162744" strokeWidth="1.6" />
+                <rect x="15.5" y="29" width="5" height="2.4" rx="1.2" fill="#94A3B8" stroke="#162744" strokeWidth="1.4" />
+              </svg>
+            </div>
+            <span className="mt-1 text-xs sm:text-sm font-black text-white cartoon-stroke-sm whitespace-nowrap">
+              提示
+            </span>
           </button>
 
-          {/* Emergency +1 VIP Bay */}
+          {/* Pedestal 3: Emergency +1 VIP Bay */}
           <button
             type="button"
             tabIndex={-1}
-            disabled={state.extraBayUsed || state.bayCount >= state.maxBays}
+            disabled={!canUnlockBay}
             onClick={(e) => handleUtilityClick(e, onUnlockBay)}
             aria-label="扩容1个临时泊位"
-            className={`min-h-[42px] px-3 sm:px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-1.5 transition-transform duration-150 whitespace-nowrap shrink-0 ${
-              state.extraBayUsed || state.bayCount >= state.maxBays
-                ? 'bg-[#ECE9DF]/60 text-[#94A3B8] cursor-not-allowed'
-                : 'bg-[#DBEAFE] hover:bg-[#BFDBFE] active:scale-95 text-[#1E40AF] border border-[#2563EB]/25 cursor-pointer'
+            className={`group relative flex flex-col items-center transition-transform duration-100 ${
+              !canUnlockBay ? 'opacity-55 cursor-not-allowed' : 'cursor-pointer active:translate-y-1'
             }`}
           >
-            <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.4">
-              <path d="M12 5v14M5 12h14" />
-            </svg>
-            <span>+1泊位</span>
+            <div className="relative w-14 h-11 sm:w-16 sm:h-12 flex items-center justify-center">
+              <div className="absolute bottom-0 inset-x-0 h-7 sm:h-8 rounded-full bg-gradient-to-b from-[#49A5FF] to-[#1D73E6] border-[2.5px] border-[#133163] shadow-[0_4px_0_#133163,inset_0_2px_0_rgba(255,255,255,0.55)]" />
+              <div className="relative z-10 -mt-4 w-9 h-9 rounded-full bg-gradient-to-b from-[#5EE82A] to-[#22B50E] border-2 border-[#144E0A] flex items-center justify-center shadow-[0_3px_0_#144E0A]">
+                <svg viewBox="0 0 24 24" className="w-5 h-5 text-white" fill="none" stroke="currentColor" strokeWidth="3.6" strokeLinecap="round">
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+              </div>
+              {canUnlockBay && (
+                <span className="absolute -top-2 -right-1 z-20 min-w-[22px] h-[22px] px-1 rounded-lg bg-[#EC3A9F] border-2 border-[#162744] text-white font-mono-num text-[11px] font-black flex items-center justify-center shadow-sm">
+                  1
+                </span>
+              )}
+            </div>
+            <span className="mt-1 text-xs sm:text-sm font-black text-white cartoon-stroke-sm whitespace-nowrap">
+              +1泊位
+            </span>
           </button>
 
-          {/* Queue Smart Reorder */}
+          {/* Pedestal 4: Shuffle / Reorder Queue (Yellow Toy Bus + Swap Icon from Screenshot 1 & 3!) */}
           <button
             type="button"
             tabIndex={-1}
-            disabled={state.shuffleUsed}
+            disabled={!canReorder}
             onClick={(e) => handleUtilityClick(e, onReorderQueue)}
             aria-label="优先重排匹配候车乘客"
-            className={`min-h-[42px] px-3 sm:px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-1.5 transition-transform duration-150 whitespace-nowrap shrink-0 ${
-              state.shuffleUsed
-                ? 'bg-[#ECE9DF]/60 text-[#94A3B8] cursor-not-allowed'
-                : 'bg-[#D1FAE5] hover:bg-[#A7F3D0] active:scale-95 text-[#065F46] border border-[#059669]/25 cursor-pointer'
+            className={`group relative flex flex-col items-center transition-transform duration-100 ${
+              !canReorder ? 'opacity-55 cursor-not-allowed' : 'cursor-pointer active:translate-y-1'
             }`}
           >
-            <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.2">
-              <path d="M16 3h5v5" />
-              <path d="M4 20L21 3" />
-              <path d="M21 16v5h-5" />
-              <path d="M15 15l6 6" />
-              <path d="M4 4l5 5" />
-            </svg>
-            <span className="hidden xs:inline">重排候车</span>
-            <span className="xs:hidden">重排</span>
+            <div className="relative w-14 h-11 sm:w-16 sm:h-12 flex items-center justify-center">
+              <div className="absolute bottom-0 inset-x-0 h-7 sm:h-8 rounded-full bg-gradient-to-b from-[#49A5FF] to-[#1D73E6] border-[2.5px] border-[#133163] shadow-[0_4px_0_#133163,inset_0_2px_0_rgba(255,255,255,0.55)]" />
+              {/* Cute Yellow Toy Bus + Swap Arrows SVG */}
+              <svg
+                viewBox="0 0 44 34"
+                className="relative z-10 w-11 h-9 -mt-4 drop-shadow-[0_2.5px_0_#162744]"
+              >
+                {/* Yellow bus body */}
+                <rect x="8" y="6" width="30" height="19" rx="5" fill="#FACC15" stroke="#162744" strokeWidth="2.4" />
+                <rect x="11" y="9" width="24" height="6" rx="2" fill="#FFE875" />
+                {/* Bus windows */}
+                <rect x="12" y="13" width="6" height="5" rx="1" fill="#1E3A5F" />
+                <rect x="20" y="13" width="6" height="5" rx="1" fill="#1E3A5F" />
+                <rect x="28" y="13" width="6" height="5" rx="1" fill="#1E3A5F" />
+                {/* Wheels */}
+                <circle cx="15" cy="25" r="3.4" fill="#1E293B" stroke="#162744" strokeWidth="1.5" />
+                <circle cx="31" cy="25" r="3.4" fill="#1E293B" stroke="#162744" strokeWidth="1.5" />
+                {/* Crisp white swap badge */}
+                <circle cx="11" cy="18" r="7.5" fill="#FFFFFF" stroke="#162744" strokeWidth="2.2" />
+                <path
+                  d="M7.8 16.8c.8-2 3.2-2.8 5-1.6M14.2 19.2c-.8 2-3.2 2.8-5 1.6"
+                  fill="none"
+                  stroke="#162744"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                />
+              </svg>
+              {canReorder && (
+                <span className="absolute -top-2 -right-1 z-20 min-w-[22px] h-[22px] px-1 rounded-lg bg-[#EC3A9F] border-2 border-[#162744] text-white font-mono-num text-[11px] font-black flex items-center justify-center shadow-sm">
+                  1
+                </span>
+              )}
+            </div>
+            <span className="mt-1 text-xs sm:text-sm font-black text-white cartoon-stroke-sm whitespace-nowrap">
+              随机
+            </span>
           </button>
 
-          <div className="h-6 w-px bg-[#1C232B]/15 hidden sm:block" aria-hidden="true" />
-
-          {/* Live Traffic Light Priority Wave */}
-          <button
-            type="button"
-            tabIndex={-1}
-            onClick={(e) => handleUtilityClick(e, onToggleSignal)}
-            aria-label="切换路口绿波信号"
-            title="手动切换外环路口信号灯放行方向"
-            className="hidden sm:flex min-h-[42px] px-3 py-2 rounded-xl bg-[#ECE9DF] hover:bg-[#E2DEC9] active:scale-95 text-[#1C232B] text-xs font-bold items-center gap-1.5 transition-transform duration-150 cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.1">
-              <rect x="7" y="2" width="10" height="20" rx="3" />
-              <circle cx="12" cy="7" r="1.6" fill="#EF4444" stroke="none" />
-              <circle cx="12" cy="12" r="1.6" fill="#F59E0B" stroke="none" />
-              <circle cx="12" cy="17" r="1.6" fill="#22C55E" stroke="none" />
-            </svg>
-            <span>{signalLabel}</span>
-          </button>
-
-          {/* Simulation Speed 1x / 2x */}
+          {/* Compact Speed Multiplier Pedestal (1x / 2x) */}
           <button
             type="button"
             tabIndex={-1}
             onClick={(e) => handleUtilityClick(e, onToggleSpeed)}
             aria-label="切换模拟倍速"
-            className={`min-h-[42px] px-3 py-2 rounded-xl font-mono-num text-xs font-bold transition-transform duration-150 active:scale-95 cursor-pointer whitespace-nowrap shrink-0 ${
-              speedMultiplier === 2
-                ? 'bg-[#1C232B] text-[#FDE047]'
-                : 'bg-[#ECE9DF] hover:bg-[#E2DEC9] text-[#1C232B]'
-            }`}
+            className="group relative flex flex-col items-center cursor-pointer transition-transform duration-100 active:translate-y-1"
           >
-            {speedMultiplier}×
+            <div className="relative w-12 h-11 sm:w-14 sm:h-12 flex items-center justify-center">
+              <div
+                className={`absolute bottom-0 inset-x-0 h-7 sm:h-8 rounded-full border-[2.5px] border-[#133163] shadow-[0_4px_0_#133163,inset_0_2px_0_rgba(255,255,255,0.55)] ${
+                  speedMultiplier === 2
+                    ? 'bg-gradient-to-b from-[#FDE047] to-[#EA9B08]'
+                    : 'bg-gradient-to-b from-[#49A5FF] to-[#1D73E6]'
+                }`}
+              />
+              <span className="relative z-10 -mt-2 font-mono-num text-base sm:text-lg font-black text-white cartoon-stroke-sm">
+                {speedMultiplier}×
+              </span>
+            </div>
+            <span className="mt-1 text-xs sm:text-sm font-black text-white cartoon-stroke-sm whitespace-nowrap">
+              倍速
+            </span>
           </button>
         </div>
       </div>
